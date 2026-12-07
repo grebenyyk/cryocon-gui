@@ -7,7 +7,15 @@ controller, speaking its ASCII command protocol over TCP (port 5000).
 charts with crosshair readout, schedule editor, console](docs/screenshot.png)
 
 Features:
-- connect / auto-reconnect, live readout (temperature, setpoint, heater power)
+- connect / auto-reconnect, live readout (temperature, setpoint, heater power).
+  The link only counts as **connected** once the instrument has answered
+  `*IDN?` — a bare TCP accept never does. Every failed attempt is reported
+  with the reason and the check that tells the cases apart (unreachable →
+  no `192.168.1.x` address on Ethernet / VPN on; accepted-but-silent → a
+  proxy answered instead, or the 22C's single TCP session is still held by
+  a previous client → power-cycle it). A link that stops answering
+  mid-session is dropped within ~3 s and said so — never a green lamp over
+  empty polls.
 - live charts (T + setpoint; heater power) — all panels drag-resizable
 - schedule editor & runner with the same grammar as `cryocon.sh`
   (`control / stop / set / rate / wait / stable / log`)

@@ -1,7 +1,7 @@
 //! Left panel: live readout tiles, manual setpoint control, safety
 //! settings; and the two central charts (temperature, heater power).
 
-use super::{CryoApp, BLUE, GREEN, INK2, MUTED, ORANGE, RED, TYPES};
+use super::{CryoApp, BLUE, GREEN, INK2, LinkState, MUTED, ORANGE, RED, TYPES};
 use super::rate_gate::PendingRun;
 use egui_plot::{Legend, Line, Plot, PlotPoint, PlotResponse};
 
@@ -30,6 +30,14 @@ impl CryoApp {
         ui.heading("live");
         ui.add_space(4.0);
 
+        // The readings below are only live while the link is up. With no
+        // link they are the last ones ever seen (or nothing) — say so
+        // right where the numbers are, not just as a dot in the top bar.
+        let linked = matches!(self.link_state, LinkState::On { .. });
+        if !linked {
+            link_notice(ui, &self.link_state);
+        }
+
         big_tile(ui, "temperature A", self.snap.t_a, "K", BLUE);
         big_tile(ui, "setpoint 1", self.snap.setpoint_1, "K", INK2);
         big_tile(ui, "heater power", self.snap.power_1, "%", ORANGE);
@@ -42,9 +50,9 @@ impl CryoApp {
         // ---- loop control: after STOP, setpoints don't heat until ON ----
         ui.horizontal(|ui| {
             let (color, status) = match self.control_on {
-                Some(true) => (GREEN, "control ON"),
-                Some(false) => (RED, "control OFF"),
-                None => (MUTED, "control ?"),
+                Some(true) if linked => (GREEN, "control ON"),
+                Some(false) if linked => (RED, "control OFF"),
+                _ => (MUTED, if linked { "control ?" } else { "control — no link" }),
             };
             ui.colored_label(color, "●").on_hover_text(
                 "the instrument's CONTROL/STOP for all loops. After STOP ALL \
@@ -238,6 +246,12 @@ impl CryoApp {
     /// Panel-1 inputs parsed, with the rate derived from the live
     /// temperature (Err carries the reason, shown in the preview line).
     fn derived_rate(&self) -> Result<f64, String> {
+        // "not connected" is the honest reason before a verified link —
+        // a bare TCP accept used to make this say "no live temperature"
+        // instead, which sent people looking at the sensor
+        if !matches!(self.link_state, LinkState::On { .. }) {
+            return Err("not connected".into());
+        }
         let target: f64 = self
             .quick_target_time
             .trim()
@@ -352,6 +366,45 @@ impl CryoApp {
             format!("t {:.1} min   P {:.1} %", v.x, v.y)
         });
     }
+}
+
+/// The explicit "no connection" notice at the top of the live panel: what
+/// the app is doing, why it is not connected (once an attempt failed), and
+/// the fact that nothing shown below is live or under app control.
+fn link_notice(ui: &mut egui::Ui, state: &LinkState) {
+    let (headline, detail) = match state {
+        LinkState::On { .. } => return, // the caller filters this; be safe
+        LinkState::Off => (
+            "not connected".to_string(),
+            "press 'connect' in the top bar to reach the instrument".to_string(),
+        ),
+        LinkState::Connecting { reason: None } => (
+            "connecting…".to_string(),
+            "waiting for the instrument's answer".to_string(),
+        ),
+        LinkState::Connecting { reason: Some(why) } => (
+            "NOT CONNECTED".to_string(),
+            why.message(),
+        ),
+    };
+    let warn = matches!(state, LinkState::Connecting { reason: Some(_) });
+    ui.vertical(|ui| {
+        ui.label(
+            egui::RichText::new(headline)
+                .strong()
+                .color(if warn { RED } else { ORANGE }),
+        );
+        ui.label(egui::RichText::new(detail).small().color(INK2));
+        ui.label(
+            egui::RichText::new(
+                "readings below are NOT live — nothing is under app control",
+            )
+            .small()
+            .color(MUTED),
+        );
+        ui.add_space(6.0);
+        ui.separator();
+    });
 }
 
 fn big_tile(ui: &mut egui::Ui, name: &str, v: Option<f64>, unit: &str, color: egui::Color32) {

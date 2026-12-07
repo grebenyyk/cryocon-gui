@@ -243,16 +243,30 @@ fn execute(
     match step {
         Step::Control => {
             if !dry_run {
-                if let DeviceReply::Error(e) = ask(DeviceCmd::Control) {
-                    say(format!("ERROR: control on failed: {e}"));
-                    return false;
+                match ask(DeviceCmd::Control) {
+                    DeviceReply::Ok => {}
+                    // a NAK is a refusal, not a success — both end the run
+                    DeviceReply::Nak(e) | DeviceReply::Error(e) => {
+                        say(format!("ERROR: control on failed: {e}"));
+                        return false;
+                    }
+                    _ => {}
                 }
             }
             true
         }
         Step::Stop => {
             if !dry_run {
-                let _ = ask(DeviceCmd::Stop);
+                // a STOP that does not get through must be loud: the
+                // heaters are then in an unknown state
+                match ask(DeviceCmd::Stop) {
+                    DeviceReply::Ok => {}
+                    DeviceReply::Nak(e) | DeviceReply::Error(e) => {
+                        say(format!("ERROR: control stop failed: {e}"));
+                        return false;
+                    }
+                    _ => {}
+                }
             }
             true
         }

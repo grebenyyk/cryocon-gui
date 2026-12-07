@@ -19,7 +19,7 @@
 //! [`Snapshot`] — this is what the live view shows.
 
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -89,11 +89,95 @@ impl Default for Snapshot {
     }
 }
 
+/// Why there is no link to the instrument — typed, so the UI can say the
+/// right thing for each case instead of one blanket "connection failed".
+///
+/// Every case below was met for real while setting up the 2026-12-04
+/// session; the remarks are what told them apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LinkError {
+    /// nothing answered the TCP handshake at `addr` (unreachable, refused,
+    /// or timed out — `why` says which, in the OS's words). Typical cause:
+    /// this Mac has no address on the instrument's LAN, so the packets
+    /// leave through Wi-Fi/VPN instead of Ethernet.
+    Unreachable { addr: String, why: String },
+    /// the TCP handshake completed, but `*IDN?` stayed unanswered. Either
+    /// whatever accepted is not the controller (a proxy/VPN in TUN mode
+    /// accepts every connection locally; so does some other host with the
+    /// same address), or the 22C's single TCP session is still held by a
+    /// previous client — the controller's front panel tells which: its
+    /// Network Config menu lists the last command received, and it stays
+    /// blank when nothing arrived.
+    Silent { addr: String, detail: String },
+    /// the peer accepted and then closed/reset the connection: not a
+    /// Cryo-con on that address.
+    Closed { addr: String, detail: String },
+    /// a live link stopped answering mid-session (cable pulled, controller
+    /// off, a wedged TCP session): the controller's own state is now
+    /// unknown.
+    Lost { detail: String },
+}
+
+impl LinkError {
+    /// The address involved, for the cases that have one.
+    pub fn addr(&self) -> Option<&str> {
+        match self {
+            LinkError::Unreachable { addr, .. }
+            | LinkError::Silent { addr, .. }
+            | LinkError::Closed { addr, .. } => Some(addr),
+            LinkError::Lost { .. } => None,
+        }
+    }
+
+    /// One line for the console / banner: what happened, and the check
+    /// that tells the cases apart.
+    pub fn message(&self) -> String {
+        match self {
+            LinkError::Unreachable { addr, why } => format!(
+                "cannot reach {addr} ({why}) — is this Mac on the controller's \
+                 LAN with a 192.168.1.x address on its Ethernet adapter, and is \
+                 a VPN/proxy off?"
+            ),
+            LinkError::Silent { addr, detail } => format!(
+                "{addr} accepted the TCP connection but gave no answer to *IDN? \
+                 ({detail}) — either a VPN/proxy or another device answered \
+                 instead of the controller, or the 22C's single TCP session is \
+                 still held by a previous client. Check the 22C front panel \
+                 (System > Network Config): a blank 'last command' line means \
+                 nothing arrived — power-cycle the controller and connect one \
+                 client at a time."
+            ),
+            LinkError::Closed { addr, detail } => format!(
+                "{addr} accepted the TCP connection and then closed it ({detail}) \
+                 — not a Cryo-con on this address; check the IP and any VPN/proxy"
+            ),
+            LinkError::Lost { detail } => {
+                format!("the instrument stopped answering ({detail})")
+            }
+        }
+    }
+
+    /// A short comma-free tag for the CSV event column.
+    pub fn tag(&self) -> &'static str {
+        match self {
+            LinkError::Unreachable { .. } => "unreachable",
+            LinkError::Silent { .. } => "no answer from the instrument",
+            LinkError::Closed { .. } => "connection closed by peer",
+            LinkError::Lost { .. } => "instrument stopped answering",
+        }
+    }
+}
+
 /// Events the worker pushes to the UI unprompted.
 #[derive(Clone, Debug)]
 pub enum DeviceEvent {
-    Connected(String),   // carries *IDN? text
-    Disconnected(String), // carries the reason; worker keeps retrying
+    /// the instrument answered *IDN? — carries that text. Sent only after
+    /// a verified handshake: a bare TCP accept is not a connection.
+    Connected(String),
+    /// there is no usable link — carries why. Sent for every failed
+    /// connect attempt as well as for a live link dying; the worker keeps
+    /// retrying.
+    Disconnected(LinkError),
     Snapshot(Snapshot),
 }
 
@@ -179,15 +263,17 @@ impl Worker {
                         }
                         if Instant::now() >= backoff {
                             match Connection::connect(&addr) {
-                                Ok(mut c) => {
-                                    // greet with *IDN? so the UI can show
-                                    // exactly which instrument answered
-                                    let idn = c.query("*IDN?").unwrap_or_default();
+                                Ok((c, idn)) => {
                                     let _ =
                                         events.send(DeviceEvent::Connected(idn));
                                     conn = Some(c);
                                 }
-                                Err(_) => {
+                                Err(reason) => {
+                                    // every failed attempt is reported — the
+                                    // lamp must never look connected while
+                                    // the instrument is not answering
+                                    let _ = events
+                                        .send(DeviceEvent::Disconnected(reason));
                                     backoff = Instant::now() + Duration::from_secs(2)
                                 }
                             }
@@ -202,11 +288,8 @@ impl Worker {
                         match requests.recv_timeout(Duration::from_millis(100)) {
                             Ok(req) if matches!(req.cmd, DeviceCmd::Shutdown) => return,
                             Ok(req) => {
-                                let keep = c.serve(req, &events);
-                                if !keep {
-                                    let _ = events.send(DeviceEvent::Disconnected(
-                                        "connection lost".into(),
-                                    ));
+                                if !c.serve(req, &events) {
+                                    // serve() has already said why
                                     break 'connected;
                                 }
                             }
@@ -234,6 +317,18 @@ impl Worker {
 
 // --------------------------------------------------------------------------
 
+/// How long the TCP handshake may take. A plain `connect` to an
+/// unreachable address sits in the kernel's SYN retries for well over a
+/// minute on macOS — during which the worker could not even serve a
+/// shutdown.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// how long a query waits for its answer line
+const QUERY_WAIT_MS: u64 = 2000;
+/// how long a set command is watched for a NAK (silence means accepted)
+const SET_WAIT_MS: u64 = 400;
+/// `read_line`'s error text for EOF — the peer closed the socket
+const INSTRUMENT_CLOSED: &str = "instrument closed the connection";
+
 /// An open connection plus its read/write halves.
 struct Connection {
     writer: TcpStream,
@@ -241,16 +336,67 @@ struct Connection {
 }
 
 impl Connection {
-    fn connect(addr: &str) -> Result<Self, String> {
-        let stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
+    /// Open the socket AND make the instrument identify itself; returns
+    /// the connection together with its `*IDN?` answer.
+    ///
+    /// A finished TCP handshake proves nothing about *who* accepted it: a
+    /// proxy accepting on the instrument's behalf, another host with the
+    /// same address, or a 22C whose single TCP session a previous client
+    /// still holds — all complete the handshake and then say nothing. So
+    /// `*IDN?` must be answered before this returns `Ok`. (A session on
+    /// 2026-12-04 showed a green lamp, `connected: ` with an empty IDN and
+    /// three minutes of empty polls while the controller's own "last
+    /// command received" line stayed blank: it had got nothing at all.)
+    fn connect(addr: &str) -> Result<(Self, String), LinkError> {
+        // resolve first, so the handshake can be bounded (see
+        // CONNECT_TIMEOUT)
+        let unreachable = |why: String| LinkError::Unreachable {
+            addr: addr.to_string(),
+            why,
+        };
+        let sock_addr = addr
+            .to_socket_addrs()
+            .map_err(|e| unreachable(e.to_string()))?
+            .next()
+            .ok_or_else(|| unreachable("no address".into()))?;
+        let stream = TcpStream::connect_timeout(&sock_addr, CONNECT_TIMEOUT)
+            .map_err(|e| unreachable(e.to_string()))?;
         stream
             .set_nodelay(true)
-            .map_err(|e| e.to_string())?;
-        let writer = stream.try_clone().map_err(|e| e.to_string())?;
-        Ok(Self {
+            .map_err(|e| unreachable(e.to_string()))?;
+        let reader = BufReader::new(
+            stream
+                .try_clone()
+                .map_err(|e| unreachable(e.to_string()))?,
+        );
+        let mut c = Self {
             writer: stream,
-            reader: BufReader::new(writer.try_clone().map_err(|e| e.to_string())?),
-        })
+            reader,
+        };
+        let idn = match c.try_query("*IDN?") {
+            Ok(Some(line)) => line,
+            // silence: a wedged session, or a stand-in that accepted
+            Ok(None) => {
+                return Err(LinkError::Silent {
+                    addr: addr.to_string(),
+                    detail: format!("no answer within {QUERY_WAIT_MS} ms"),
+                })
+            }
+            // closed / reset / unwritable: not the instrument
+            Err(detail) => {
+                return Err(LinkError::Closed {
+                    addr: addr.to_string(),
+                    detail,
+                })
+            }
+        };
+        if idn.trim().is_empty() {
+            return Err(LinkError::Closed {
+                addr: addr.to_string(),
+                detail: "answered *IDN? with an empty line".into(),
+            });
+        }
+        Ok((c, idn))
     }
 
     /// Send one command line. Safe on its own; IO errors bubble up.
@@ -263,13 +409,17 @@ impl Connection {
     /// Read one answer line. `wait_ms` is how long we'll block for an
     /// answer: generous for queries, short for set commands (which usually
     /// answer nothing at all, so a timeout simply means "accepted").
+    ///
+    /// A timeout is `Ok(None)` — the instrument may just be busy. The peer
+    /// *closing* the socket is an error instead: that link is gone, and
+    /// whatever is sent next would only vanish into it.
     fn read_line(&mut self, wait_ms: u64) -> Result<Option<String>, String> {
         self.writer
             .set_read_timeout(Some(Duration::from_millis(wait_ms)))
             .map_err(|e| e.to_string())?;
         let mut buf = String::new();
         match self.reader.read_line(&mut buf) {
-            Ok(0) => Ok(None), // device closed the line cleanly / nothing came
+            Ok(0) => Err(INSTRUMENT_CLOSED.into()),
             Ok(_) => Ok(Some(buf.trim_end_matches(['\r', '\n']).to_string())),
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
@@ -283,17 +433,25 @@ impl Connection {
 
     /// Perform a query (expects one answer line).
     fn query(&mut self, q: &str) -> Result<String, String> {
-        self.send(q)?;
-        match self.read_line(2000)? {
+        match self.try_query(q)? {
             Some(line) => Ok(line),
-            None => Err(format!("no answer to {q:?}")),
+            None => Err(format!("no answer to {q:?} within {QUERY_WAIT_MS} ms")),
         }
+    }
+
+    /// A query that reports *silence* as `Ok(None)` — the handshake uses
+    /// it to tell a wedged session (nothing comes back) from a peer that
+    /// is simply not the instrument (it closes or resets the socket).
+    fn try_query(&mut self, q: &str) -> Result<Option<String>, String> {
+        self.send(q).map_err(|e| format!("sending {q:?}: {e}"))?;
+        self.read_line(QUERY_WAIT_MS)
+            .map_err(|e| format!("{q:?}: {e}"))
     }
 
     /// Perform a set command (no answer expected; NAK is an error).
     fn set(&mut self, cmd: &str) -> Result<(), String> {
-        self.send(cmd)?;
-        match self.read_line(400)? {
+        self.send(cmd).map_err(|e| format!("sending {cmd:?}: {e}"))?;
+        match self.read_line(SET_WAIT_MS)? {
             None => Ok(()), // silence = accepted, as on the real box
             Some(line) if is_nak(&line) => Err(format!("instrument rejected {cmd:?}")),
             Some(_) => Ok(()), // some firmwares echo *something*; accept
@@ -301,28 +459,31 @@ impl Connection {
     }
 
     /// Poll everything the live view needs; emits a Snapshot event.
-    /// Returns Err only on transport failure (caller drops the link).
-    fn poll(&mut self, events: &Sender<DeviceEvent>) -> Result<(), String> {
+    /// `Err` = the instrument stopped answering: the caller drops the link.
+    /// (A failing poll used to be swallowed — a dead socket then looked
+    /// connected for the rest of the session.)
+    fn poll(&mut self, events: &Sender<DeviceEvent>) -> Result<(), LinkError> {
         let snap = self
             .poll_snapshot()
-            .unwrap_or_default();
+            .map_err(|detail| LinkError::Lost { detail })?;
         let _ = events.send(DeviceEvent::Snapshot(snap));
         Ok(())
     }
 
-    fn poll_snapshot(&mut self) -> Option<Snapshot> {
-        let t_a = parse_number(&self.query("INPUT? A").ok()?);
-        let t_b = parse_number(&self.query("INPUT? B").ok()?);
-        let setpoint_1 = parse_number(&self.query("LOOP 1:SETP?").ok()?);
-        let rate_1 = parse_number(&self.query("LOOP 1:RATE?").ok()?);
-        let power_1 = parse_number(&self.query("LOOP 1:OUTPWR?").ok()?);
-        // CONTROL? is a documented query; if the firmware NAKs it we simply
-        // get None and the app keeps its own bookkeeping
-        let control_on = self
-            .query("CONTROL?")
-            .ok()
-            .and_then(|s| parse_on_off(&s));
-        Some(Snapshot {
+    /// One reading of everything we display. `Err` carries the first query
+    /// that got no answer line — the link is not usable. A sensor that
+    /// answers "......." is *not* an error: it is a `None` field.
+    fn poll_snapshot(&mut self) -> Result<Snapshot, String> {
+        let t_a = parse_number(&self.query("INPUT? A")?);
+        let t_b = parse_number(&self.query("INPUT? B")?);
+        let setpoint_1 = parse_number(&self.query("LOOP 1:SETP?")?);
+        let rate_1 = parse_number(&self.query("LOOP 1:RATE?")?);
+        let power_1 = parse_number(&self.query("LOOP 1:OUTPWR?")?);
+        // CONTROL? is a documented query, but a firmware without it must
+        // not lose the link over it: whatever comes back (a NAK, nothing)
+        // simply leaves the state unknown
+        let control_on = self.query("CONTROL?").ok().and_then(|s| parse_on_off(&s));
+        Ok(Snapshot {
             t_a,
             t_b,
             setpoint_1,
@@ -334,40 +495,60 @@ impl Connection {
     }
 
     /// Answer one request from the UI / schedule runner.
-    /// Returns false when the connection died and should be dropped.
+    /// Returns false when the connection is dead and must be dropped (the
+    /// reason has been sent to the UI as well as to the requester).
+    /// A set command the *instrument* refuses with NAK keeps the link — it
+    /// is alive and merely said no; one that fails on the wire does not.
     fn serve(&mut self, req: Request, events: &Sender<DeviceEvent>) -> bool {
-        let reply = match req.cmd {
+        // the wire failed: tell the requester, and the UI that the link
+        // is gone (the schedule's `stable` step sees the text, the lamp
+        // sees the Lost)
+        let lost = |events: &Sender<DeviceEvent>, detail: String| {
+            let _ = events.send(DeviceEvent::Disconnected(LinkError::Lost {
+                detail: detail.clone(),
+            }));
+            DeviceReply::Error(detail)
+        };
+        let (reply, keep) = match req.cmd {
             DeviceCmd::Shutdown => return false, // caller handles
             DeviceCmd::Poll => match self.poll_snapshot() {
-                Some(s) => DeviceReply::Snapshot(s),
-                None => {
-                    let _ = events.send(DeviceEvent::Disconnected(
-                        "connection lost during poll".into(),
-                    ));
-                    return false;
-                }
+                Ok(s) => (DeviceReply::Snapshot(s), true),
+                Err(why) => (lost(events, why), false),
             },
             DeviceCmd::RawQuery(q) => match self.query(&q) {
-                Ok(text) => DeviceReply::Text(text),
-                Err(e) => {
-                    let _ = events.send(DeviceEvent::Disconnected(e));
-                    return false;
-                }
+                Ok(text) => (DeviceReply::Text(text), true),
+                Err(e) => (lost(events, e), false),
             },
             DeviceCmd::SetSetpoint { loop_n, value } => {
-                self.set(&format!("LOOP {loop_n}:SETP {value}")).into_reply()
+                self.set_reply(events, format!("LOOP {loop_n}:SETP {value}"))
             }
             DeviceCmd::SetLoopType { loop_n, typ } => {
-                self.set(&format!("LOOP {loop_n}:TYPE {typ}")).into_reply()
+                self.set_reply(events, format!("LOOP {loop_n}:TYPE {typ}"))
             }
             DeviceCmd::SetRate { loop_n, value_k_per_min } => {
-                self.set(&format!("LOOP {loop_n}:RATE {value_k_per_min}")).into_reply()
+                self.set_reply(events, format!("LOOP {loop_n}:RATE {value_k_per_min}"))
             }
-            DeviceCmd::Control => self.set("CONTROL").into_reply(),
-            DeviceCmd::Stop => self.set("STOP").into_reply(),
+            DeviceCmd::Control => self.set_reply(events, "CONTROL".into()),
+            DeviceCmd::Stop => self.set_reply(events, "STOP".into()),
         };
         let _ = req.reply.send(reply);
-        true
+        keep
+    }
+
+    /// A set command's (reply, keep the link): NAK keeps it — the
+    /// instrument is alive and merely refused. A transport failure drops
+    /// it and is reported as a lost link.
+    fn set_reply(&mut self, events: &Sender<DeviceEvent>, cmd: String) -> (DeviceReply, bool) {
+        let reply = self.set(&cmd).into_reply();
+        let keep = !matches!(reply, DeviceReply::Error(_));
+        if !keep {
+            if let DeviceReply::Error(detail) = &reply {
+                let _ = events.send(DeviceEvent::Disconnected(LinkError::Lost {
+                    detail: detail.clone(),
+                }));
+            }
+        }
+        (reply, keep)
     }
 }
 
@@ -423,5 +604,95 @@ mod tests {
         assert_eq!(parse_on_off(" off "), Some(false));
         assert_eq!(parse_on_off("NAK"), None); // firmware without the query
         assert_eq!(parse_on_off(""), None);
+    }
+
+    /// A peer that accepts the TCP connection and then says nothing must
+    /// not pass as the instrument — the 22C with its single TCP session
+    /// still held by a previous client behaves exactly like this (ping and
+    /// the web page answer, port 5000 does not). Takes ~QUERY_WAIT_MS by
+    /// construction.
+    #[test]
+    fn a_silent_tcp_peer_is_not_a_connection() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (_held_open, _) = listener.accept().unwrap();
+            let _ = release_rx.recv(); // stay silent until told otherwise
+        });
+        let outcome = Connection::connect(&addr);
+        release_tx.send(()).unwrap();
+        server.join().unwrap();
+        // (.err().expect(): the Ok side holds a TcpStream, which has no
+        // Debug, so expect_err() is not available here)
+        match outcome.err().expect("a silent peer must not count as connected") {
+            LinkError::Silent { addr: got, .. } => assert_eq!(got, addr),
+            other => panic!("expected Silence, got {other:?}"),
+        }
+    }
+
+    /// A peer that accepts and then closes the socket is a different
+    /// story from a silent one: not a Cryo-con, rather than a wedged
+    /// session — the message must say so.
+    #[test]
+    fn a_peer_closing_on_the_greeting_is_reported_as_closed() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            drop(sock); // good-bye
+        });
+        match Connection::connect(&addr).err().expect("must not connect") {
+            LinkError::Closed { addr: got, .. } => assert_eq!(got, addr),
+            other => panic!("expected Closed, got {other:?}"),
+        }
+    }
+
+    /// A peer that answers the greeting and then goes away must fail the
+    /// very next poll — at once, not after a timeout, and not silently.
+    #[test]
+    fn a_peer_closing_after_the_handshake_fails_the_next_poll() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let _ = std::io::Read::read(&mut sock, &mut buf); // "*IDN?"
+            std::io::Write::write_all(&mut sock, b"Cryo-con,22C,204056,3.39F\r\n")
+                .unwrap();
+            drop(sock); // and gone
+        });
+        let (mut c, idn) =
+            Connection::connect(&addr).expect("the handshake itself is fine");
+        assert!(idn.contains("22C"), "{idn}");
+        let err = c.poll_snapshot().err().expect("the dead socket must fail");
+        assert!(!err.contains("within"), "should fail at once, not time out: {err}");
+        assert!(err.contains("INPUT? A"), "{err}");
+    }
+
+    #[test]
+    fn link_errors_say_which_check_tells_them_apart() {
+        let silent = LinkError::Silent {
+            addr: "192.168.1.5:5000".into(),
+            detail: "no answer within 2000 ms".into(),
+        };
+        let msg = silent.message();
+        assert!(msg.contains("power-cycle"), "{msg}");
+        assert!(msg.contains("front panel"), "{msg}");
+        assert_eq!(silent.addr(), Some("192.168.1.5:5000"));
+
+        let unreachable = LinkError::Unreachable {
+            addr: "192.168.1.5:5000".into(),
+            why: "Connection refused (os error 61)".into(),
+        };
+        let msg = unreachable.message();
+        assert!(msg.contains("192.168.1.x"), "{msg}");
+        assert!(msg.contains("Connection refused"), "{msg}");
+
+        let lost = LinkError::Lost {
+            detail: "no answer to \"INPUT? A\" within 2000 ms".into(),
+        };
+        assert!(lost.addr().is_none());
+        assert!(lost.message().starts_with("the instrument stopped answering"), "{}", lost.message());
     }
 }

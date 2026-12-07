@@ -27,15 +27,26 @@ fn main() {
     );
 
     // wait for the worker to connect (it announces itself with *IDN?)
+    let mut last_reason = String::new();
     let idn = loop {
-        match ev_rx.recv_timeout(Duration::from_secs(8)) {
+        match ev_rx.recv_timeout(Duration::from_secs(10)) {
             Ok(DeviceEvent::Connected(idn)) => {
                 println!("connected: {idn}");
                 break idn;
             }
+            // the worker reports every failed attempt and keeps retrying;
+            // remember the newest reason for the timeout message
+            Ok(DeviceEvent::Disconnected(reason)) => {
+                let msg = reason.message();
+                println!("no link yet: {msg}");
+                last_reason = msg;
+            }
             Ok(other) => println!("event: {other:?}"),
             Err(RecvTimeoutError::Timeout) => {
-                eprintln!("no connection within 8 s — is the mock/instrument up?");
+                eprintln!("no connection within 10 s — is the mock/instrument up?");
+                if !last_reason.is_empty() {
+                    eprintln!("last reason: {last_reason}");
+                }
                 std::process::exit(1);
             }
             Err(RecvTimeoutError::Disconnected) => std::process::exit(1),

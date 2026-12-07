@@ -11,7 +11,7 @@ use rate_gate::RateGate;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
-use crate::device::{DeviceCmd, DeviceEvent, Request, Snapshot, Worker};
+use crate::device::{DeviceCmd, DeviceEvent, DeviceReply, LinkError, Request, Snapshot, Worker};
 use crate::logging::CsvLog;
 use crate::schedule::{self, Progress, Step};
 
@@ -58,8 +58,10 @@ pub struct Sample {
 pub enum LinkState {
     #[default]
     Off,
-    /// worker is alive but the socket is down; it retries every 2 s
-    Connecting,
+    /// worker is alive but there is no link; it keeps retrying. Carries
+    /// why once an attempt has failed, so the app can say it.
+    Connecting { reason: Option<LinkError> },
+    /// the instrument answered *IDN? (a bare TCP accept never gets here)
     On { idn: String },
 }
 
@@ -80,6 +82,10 @@ pub struct CryoApp {
     /// and out during a normal first connect (it inserts between the top
     /// bar and the panels, shoving the layout around).
     pub ever_connected: bool,
+    /// The last reason the worker reported for having no link. A failing
+    /// connect repeats every few seconds; the console is told once per
+    /// *distinct* reason, not once per attempt.
+    pub last_link_error: Option<LinkError>,
 
     // live data
     pub snap: Snapshot,
@@ -153,6 +159,7 @@ impl CryoApp {
             link: None,
             link_state: LinkState::Off,
             ever_connected: false,
+            last_link_error: None,
             snap: Snapshot::default(),
             history: Vec::new(),
             t0: std::time::Instant::now(),
@@ -227,7 +234,8 @@ impl CryoApp {
         let (ev_tx, ev_rx) = std::sync::mpsc::channel();
         Worker::spawn(self.host.clone(), port, req_rx, ev_tx);
         self.link = Some(Link { req_tx, ev_rx });
-        self.link_state = LinkState::Connecting;
+        self.link_state = LinkState::Connecting { reason: None };
+        self.last_link_error = None;
         self.history.clear();
         self.t0 = std::time::Instant::now();
         self.log_finalized = false; // new session, new log allowed
@@ -337,16 +345,34 @@ impl CryoApp {
     /// Engage or disengage loop control (the instrument's CONTROL / STOP).
     /// A stored setpoint only heats once control is ON.
     pub fn set_control(&mut self, on: bool) {
-        let reply = self.ask(if on { DeviceCmd::Control } else { DeviceCmd::Stop });
-        let ok = matches!(reply, Some(crate::device::DeviceReply::Ok));
-        self.control_on = Some(on).filter(|_| ok);
         let event = if on { "control on" } else { "control off" };
-        self.console_push(if ok {
-            event.to_string()
-        } else {
-            format!("ERROR: {event} command failed")
-        });
+        let reply = self.ask(if on { DeviceCmd::Control } else { DeviceCmd::Stop });
+        // the reason matters and is never swallowed: "rejected" is the
+        // instrument refusing, anything else is the link — say which
+        let ok = match &reply {
+            Some(DeviceReply::Ok) => true,
+            Some(DeviceReply::Nak(e)) => {
+                self.console_push(format!("ERROR: {event}: {e}"));
+                false
+            }
+            Some(DeviceReply::Error(e)) => {
+                self.console_push(format!("ERROR: {event} failed: {e}"));
+                false
+            }
+            Some(other) => {
+                self.console_push(format!("ERROR: {event}: unexpected reply {other:?}"));
+                false
+            }
+            None => {
+                self.console_push(format!(
+                    "ERROR: {event}: no reply from the device worker"
+                ));
+                false
+            }
+        };
+        self.control_on = Some(on).filter(|_| ok);
         if ok {
+            self.console_push(event.to_string());
             self.csv_row(&event);
             // turning control on with a far-away stored setpoint means
             // "drive there NOW" — say so before the chart does
@@ -380,9 +406,24 @@ impl CryoApp {
         if self.rate_gate.is_some() {
             self.rate_gate = None; // pending popups close with it
         }
+        // "heaters stopped" is only true once the instrument has taken the
+        // STOP — an unconfirmed one must be the loudest line of the report
+        let mut heaters_stopped = false;
         if self.link.is_some() {
-            let _ = self.ask(DeviceCmd::Stop);
-            parts.push("heaters stopped".into());
+            match self.ask(DeviceCmd::Stop) {
+                Some(DeviceReply::Ok) => {
+                    heaters_stopped = true;
+                    parts.push("heaters stopped".into());
+                }
+                Some(DeviceReply::Nak(e)) => {
+                    parts.push(format!("ERROR: STOP rejected by the instrument: {e}"));
+                }
+                Some(DeviceReply::Error(e)) => {
+                    parts.push(format!("ERROR: STOP not confirmed — {e}"));
+                }
+                Some(_) => parts.push("ERROR: STOP — unexpected reply".into()),
+                None => parts.push("ERROR: STOP — no reply from the device worker".into()),
+            }
         }
         if let Some(csv) = self.csv.take() {
             // `take()` drops (and closes) the file when this binding dies
@@ -395,11 +436,16 @@ impl CryoApp {
         } else {
             self.console_push(format!("STOP ALL — {}", parts.join(", ")));
         }
-        self.control_on = if self.link.is_some() { Some(false) } else { None };
-        if self.link.is_some() {
+        self.control_on = if heaters_stopped { Some(false) } else { None };
+        if heaters_stopped {
             self.console_push(
                 "loops are now OFF: setpoints are stored but will not heat \
                  until 'control on' (left panel) or a schedule 'control' step"
+                    .into(),
+            );
+        } else if self.link.is_some() {
+            self.console_push(
+                "WARNING: loop state unknown — check the instrument's front panel"
                     .into(),
             );
         }
@@ -414,6 +460,7 @@ impl CryoApp {
         self.csv = None; // close the log file with the session
         self.link_state = LinkState::Off;
         self.ever_connected = false;
+        self.last_link_error = None;
         self.console_push("disconnected".into());
     }
 
@@ -621,8 +668,39 @@ impl CryoApp {
                     self.csv_row(&event);
                 }
                 Ok(DeviceEvent::Disconnected(reason)) => {
-                    self.link_state = LinkState::Connecting;
-                    self.console_push(format!("connection lost ({reason}); retrying"));
+                    let was_on = matches!(self.link_state, LinkState::On { .. });
+                    let is_new = self.last_link_error.as_ref() != Some(&reason);
+                    self.link_state = LinkState::Connecting {
+                        reason: Some(reason.clone()),
+                    };
+                    // a dropped link is always news. A first connect that
+                    // keeps failing repeats every few seconds — say it
+                    // once per distinct reason, not once per attempt
+                    if was_on {
+                        self.console_push(format!(
+                            "CONNECTION LOST: {} — retrying",
+                            reason.message()
+                        ));
+                        self.console_push(
+                            "the instrument's state is unknown: check its front \
+                             panel before touching the heaters"
+                                .into(),
+                        );
+                        // the log must show the gap: polls stop here and a
+                        // fresh 'connected' row marks the return
+                        self.csv_row(&format!("connection lost: {}", reason.tag()));
+                    } else if is_new {
+                        self.console_push(format!(
+                            "NOT CONNECTED: {}",
+                            reason.message()
+                        ));
+                        self.console_push(
+                            "(the app keeps retrying every few seconds; nothing is \
+                             under app control until it says connected)"
+                                .into(),
+                        );
+                    }
+                    self.last_link_error = Some(reason);
                 }
                 Ok(DeviceEvent::Snapshot(s)) => {
                     // the instrument's own CONTROL? answer wins over our
@@ -955,13 +1033,28 @@ impl CryoApp {
                         }
                     });
                 }
-                // status lamp
-                let (color, note) = match &self.link_state {
-                    LinkState::Off => (MUTED, "off".to_string()),
-                    LinkState::Connecting => (ORANGE, "connecting…".into()),
-                    LinkState::On { idn } => (egui::Color32::from_rgb(0x0c, 0xa3, 0x0c), idn.clone()),
+                // status lamp. While there is no link, the bar says so in
+                // words — a colored dot alone was read as "connected" on
+                // 2026-12-04, with nothing on the wire behind it
+                let (color, note, tag) = match &self.link_state {
+                    LinkState::Off => (MUTED, "off".to_string(), None),
+                    LinkState::Connecting { reason } => (
+                        ORANGE,
+                        reason
+                            .as_ref()
+                            .map(|r| r.message())
+                            .unwrap_or_else(|| "connecting…".to_string()),
+                        Some(reason.as_ref().map_or("connecting…", |_| "no link — retrying")),
+                    ),
+                    LinkState::On { idn } => {
+                        (egui::Color32::from_rgb(0x0c, 0xa3, 0x0c), idn.clone(), None)
+                    }
                 };
-                ui.colored_label(color, "●").on_hover_text(note);
+                ui.colored_label(color, "●").on_hover_text(note.clone());
+                if let Some(tag) = tag {
+                    ui.label(egui::RichText::new(tag).small().color(ORANGE))
+                        .on_hover_text(note);
+                }
                 ui.separator();
                 ui.checkbox(&mut self.logging_enabled, "CSV log");
                 if ui.button("folder…").clicked() {
@@ -1014,18 +1107,25 @@ impl CryoApp {
         // Only for a genuine loss: a fresh connect also sits in
         // Connecting for a moment, and flashing the banner then shoves
         // the whole layout down and back (the "twitch").
-        let show = matches!(self.link_state, LinkState::Connecting)
+        let show = matches!(self.link_state, LinkState::Connecting { .. })
             && self.link.is_some()
             && self.ever_connected;
         if !show {
             return;
         }
+        let why = match &self.link_state {
+            LinkState::Connecting { reason } => reason.as_ref().map(|r| r.message()),
+            _ => None,
+        };
         egui::Panel::top("banner").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.colored_label(ORANGE, "⚠");
                 ui.label(
-                    egui::RichText::new("connection lost — the worker retries every 2 s")
-                        .color(INK2),
+                    egui::RichText::new(match &why {
+                        Some(reason) => format!("connection lost: {reason}"),
+                        None => "connection lost — retrying".to_string(),
+                    })
+                    .color(INK2),
                 );
                 if ui.small_button("give up").clicked() {
                     self.disconnect();

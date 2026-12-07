@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 
 use super::{return_pressed, CryoApp, BLUE, INK2, MUTED, RED};
-use crate::device::DeviceCmd;
+use crate::device::{DeviceCmd, DeviceReply};
 use crate::rate_calib::{self, CalibMsg, LegPlan};
 use crate::schedule::Step;
 
@@ -400,11 +400,25 @@ impl CryoApp {
                         // the leg has written to the instrument: remove
                         // heat NOW, synchronously — a delayed STOP from
                         // the thread could kill a run launched later
-                        let _ = self.ask(DeviceCmd::Stop);
-                        self.console_push(
-                            "rate calibration cancelled — stopping heaters"
-                                .into(),
-                        );
+                        match self.ask(DeviceCmd::Stop) {
+                            Some(DeviceReply::Ok) => {
+                                self.console_push(
+                                    "rate calibration cancelled — stopping heaters"
+                                        .into(),
+                                );
+                            }
+                            Some(DeviceReply::Nak(e)) | Some(DeviceReply::Error(e)) => {
+                                self.console_push(format!(
+                                    "ERROR: rate calibration cancelled, but STOP \
+                                     failed ({e}) — check the instrument"
+                                ));
+                            }
+                            _ => self.console_push(
+                                "ERROR: rate calibration cancelled; STOP got no \
+                                 reply — check the instrument"
+                                    .into(),
+                            ),
+                        }
                     } else {
                         // cancelled during settling: nothing was commanded,
                         // the instrument is exactly as it was before
