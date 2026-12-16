@@ -10,9 +10,12 @@ use rate_gate::RateGate;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::time::SystemTime;
 
 use crate::device::{DeviceCmd, DeviceEvent, DeviceReply, LinkError, Request, Snapshot, Worker};
 use crate::logging::CsvLog;
+use crate::platform::Awake;
+use crate::ramp::{is_ramp_type, PlannedRamp};
 use crate::schedule::{self, Progress, Step};
 
 /// Palette (light) — kept in one place so the panels stay consistent.
@@ -22,6 +25,20 @@ pub const MUTED: egui::Color32 = egui::Color32::from_rgb(0x89, 0x87, 0x81);
 pub const INK2: egui::Color32 = egui::Color32::from_rgb(0x52, 0x51, 0x4e);
 pub const RED: egui::Color32 = egui::Color32::from_rgb(0xd0, 0x3b, 0x3b);
 pub const GREEN: egui::Color32 = egui::Color32::from_rgb(0x0c, 0xa3, 0x0c);
+/// The planned-ramp line. Chosen by validation, not by eye: it has to sit
+/// apart from the two lines already in the temperature chart (measured
+/// temperature in BLUE, setpoint in MUTED) for every kind of color vision.
+///
+/// Violet is the only one of the palette's hues that clears the separation
+/// checks against BLUE on *both* surfaces the app is drawn on — the light
+/// one this palette was written for and the dark one macOS gives it — and
+/// on the dark surface it is this same (light-surface) step that separates
+/// best: the palette's dark violet step comes out within ΔE 10–13 of the
+/// blue, too close to tell the lines apart. What this step loses on dark is
+/// contrast against the background (2.2:1), which is why the plan is always
+/// named as well as drawn: in the legend and in the live panel. The line is
+/// dashed too, so it never relies on hue alone.
+pub const VIOLET: egui::Color32 = egui::Color32::from_rgb(0x4a, 0x3a, 0xa7);
 
 /// Plain Return pressed this frame — the dialog-confirm counterpart to
 /// Esc-cancel. Unmodified only, so ⌘Return in the schedule editor keeps
@@ -52,6 +69,8 @@ pub struct Sample {
     pub t_a: Option<f64>,
     pub setpoint: Option<f64>,
     pub power: Option<f64>,
+    /// what the ramp under way planned for this moment (see `crate::ramp`)
+    pub planned: Option<f64>,
 }
 
 #[derive(Default)]
@@ -90,7 +109,18 @@ pub struct CryoApp {
     // live data
     pub snap: Snapshot,
     pub history: Vec<Sample>,
-    pub t0: std::time::Instant,
+    /// Where the charts' time axis starts. A reading's x is its own time
+    /// minus this — never the moment it happens to be drawn (a held-up UI
+    /// used to stack a whole backlog of readings on one spot).
+    pub t0: SystemTime,
+    /// The ramp the app last commanded: what the planned line and the
+    /// "behind by" readout are computed from.
+    pub ramp: Option<PlannedRamp>,
+    /// "link x-axes": both charts always show the same time range.
+    pub link_x: bool,
+    /// Held while connected; keeps macOS from putting the app to "App Nap"
+    /// (see `platform.rs`).
+    pub awake: Option<Awake>,
 
     // logging
     pub logging_enabled: bool,
@@ -162,7 +192,10 @@ impl CryoApp {
             last_link_error: None,
             snap: Snapshot::default(),
             history: Vec::new(),
-            t0: std::time::Instant::now(),
+            t0: SystemTime::now(),
+            ramp: None,
+            link_x: false,
+            awake: None,
             logging_enabled: true,
             log_dir: dirs_documents().join("cryocon_logs"),
             csv: None,
@@ -173,7 +206,12 @@ impl CryoApp {
             console: vec!["welcome — connect to the instrument or the mock".into()],
             rate_gate: None,
             last_calib: None,
-            max_setpoint: 300.0,
+            // a guard against typos (3400 for 340), not a working limit:
+            // the experiments here run to 340 K. It used to be 300 — the
+            // instrument's over-temperature threshold — which only made
+            // sense while that disconnect was switched on. It isn't, so
+            // this clamp is the only limit above room temperature.
+            max_setpoint: 350.0,
             jump_confirm_k: 10.0,
             pending_set: None,
             log_finalized: false,
@@ -237,7 +275,13 @@ impl CryoApp {
         self.link_state = LinkState::Connecting { reason: None };
         self.last_link_error = None;
         self.history.clear();
-        self.t0 = std::time::Instant::now();
+        self.t0 = SystemTime::now();
+        self.ramp = None;
+        // sampling, logging and the display all depend on this app's
+        // timers firing; do not let macOS throttle them while connected
+        self.awake = Some(Awake::acquire(
+            "cryocon-gui is sampling the temperature controller",
+        ));
         self.log_finalized = false; // new session, new log allowed
         self.control_on = None; // unknown until we command it
         self.console_push(format!("connecting to {}:{} ...", self.host, port));
@@ -256,8 +300,14 @@ impl CryoApp {
         let (tx, rx) = std::sync::mpsc::channel();
         match purpose {
             DialogPurpose::ConnectLogFolder | DialogPurpose::ChangeLogFolder => {
+                let title = match purpose {
+                    // one asks where THIS session's log goes, the other
+                    // where the next one will
+                    DialogPurpose::ConnectLogFolder => "folder for the session's CSV log",
+                    _ => "log folder for the NEXT session",
+                };
                 let fut = rfd::AsyncFileDialog::new()
-                    .set_title("folder for the session's CSV log")
+                    .set_title(title)
                     .set_directory(self.log_dir.clone())
                     .pick_folder();
                 wait_dialog(purpose, fut, tx);
@@ -374,6 +424,9 @@ impl CryoApp {
         if ok {
             self.console_push(event.to_string());
             self.csv_row(&event);
+            if !on {
+                self.ramp = None; // nothing is following the plan any more
+            }
             // turning control on with a far-away stored setpoint means
             // "drive there NOW" — say so before the chart does
             if on {
@@ -406,6 +459,7 @@ impl CryoApp {
         if self.rate_gate.is_some() {
             self.rate_gate = None; // pending popups close with it
         }
+        self.ramp = None; // whatever was planned, this stops it
         // "heaters stopped" is only true once the instrument has taken the
         // STOP — an unconfirmed one must be the loudest line of the report
         let mut heaters_stopped = false;
@@ -461,6 +515,8 @@ impl CryoApp {
         self.link_state = LinkState::Off;
         self.ever_connected = false;
         self.last_link_error = None;
+        self.ramp = None;
+        self.awake = None; // nothing left to stay awake for
         self.console_push("disconnected".into());
     }
 
@@ -524,6 +580,22 @@ impl CryoApp {
                 };
                 self.console_push(event.clone());
                 self.csv_row(&event);
+                // a ramping set starts a new plan; any other set ends the
+                // old one (a plain setpoint has no trajectory to show)
+                self.ramp = None;
+                // the loop's stored rate is polled every cycle
+                if loop_n == 1
+                    && typ.as_deref().is_some_and(is_ramp_type)
+                    && let (Some(t_from), Some(rate)) =
+                        (self.snap.t_a, self.snap.rate_1.filter(|r| *r > 0.0))
+                {
+                    self.ramp = Some(PlannedRamp::new(
+                        t_from,
+                        SystemTime::now(),
+                        clamped,
+                        rate,
+                    ));
+                }
             }
             Some(crate::device::DeviceReply::Nak(e))
             | Some(crate::device::DeviceReply::Error(e)) => {
@@ -578,13 +650,16 @@ impl CryoApp {
         // in closed loop at 298 (same end behavior as any RampP arrival).
         // Verified on this unit 2026-09-30: sustained 100% heater, no
         // fault, at commanded rate 100.
+        // The nominal rate is a request for full power, not a trajectory
+        // anything could keep — so the warm-up reports no plan (there
+        // would be nothing meaningful to draw).
         let steps = vec![
             Step::Control,
             Step::Rate { loop_n: 1, value_k_per_min: 100.0 },
             Step::Set { loop_n: 1, value: 298.0, typ: Some("RampP".into()) },
             Step::Stable { loop_n: 1, tol_k: 2.0, timeout_s: 3600 },
         ];
-        self.start_steps(steps);
+        self.start_steps(steps, Vec::new(), false);
     }
 
     /// "new session" in the charts: rotate the log and start the charts
@@ -601,7 +676,9 @@ impl CryoApp {
         self.csv = None; // close (and thus flush) the old file
         self.log_finalized = false; // deliberate: a fresh file is wanted
         self.history.clear();
-        self.t0 = std::time::Instant::now();
+        self.t0 = SystemTime::now();
+        // the instrument keeps following the same ramp, so the planned
+        // line simply continues in the empty chart
         self.csv_row("new session"); // creates the fresh file with a marker
         let msg = match (&self.csv, had_log) {
             (Some(new), true) => format!(
@@ -617,12 +694,32 @@ impl CryoApp {
         self.console_push(msg);
     }
 
-    /// Write one CSV row (if logging is on), using the latest snapshot.
+    /// Write one CSV row for something the app just did (if logging is on).
     /// After STOP ALL / disconnect the session's log is final — a new one
     /// is only started by the next connect, never by a background poll.
     pub fn csv_row(&mut self, event: &str) {
+        if self.log_ready()
+            && let Some(log) = self.csv.as_mut()
+        {
+            log.event(event, &self.snap);
+        }
+    }
+
+    /// Write one CSV row for a reading, stamped with the reading's own
+    /// time (see `CsvLog::sample`).
+    fn csv_sample(&mut self, event: &str, s: &Snapshot) {
+        if self.log_ready()
+            && let Some(log) = self.csv.as_mut()
+        {
+            log.sample(event, s);
+        }
+    }
+
+    /// Is logging on, with a file open for this session? Opens one if
+    /// needed. Returns false when the session's log is final.
+    fn log_ready(&mut self) -> bool {
         if !self.logging_enabled || self.log_finalized {
-            return;
+            return false;
         }
         if self.csv.is_none() {
             match CsvLog::create(&self.log_dir) {
@@ -632,13 +729,11 @@ impl CryoApp {
                 }
                 Err(e) => {
                     self.console_push(format!("ERROR: cannot open CSV log: {e}"));
-                    return;
+                    return false;
                 }
             }
         }
-        if let Some(log) = self.csv.as_mut() {
-            log.row(event, &self.snap);
-        }
+        true
     }
 
     fn drain_events(&mut self) {
@@ -668,6 +763,7 @@ impl CryoApp {
                     self.csv_row(&event);
                 }
                 Ok(DeviceEvent::Disconnected(reason)) => {
+                    self.ramp = None; // without a link, nobody knows what it follows
                     let was_on = matches!(self.link_state, LinkState::On { .. });
                     let is_new = self.last_link_error.as_ref() != Some(&reason);
                     self.link_state = LinkState::Connecting {
@@ -708,15 +804,35 @@ impl CryoApp {
                     if let Some(on) = s.control_on {
                         self.control_on = Some(on);
                     }
+                    // the plan is only real while the instrument is still
+                    // under control and still heading for its target: a
+                    // setpoint changed elsewhere (front panel, web page)
+                    // means nobody is following it
+                    if let Some(ramp) = self.ramp
+                        && (!ramp.matches_setpoint(s.setpoint_1) || s.control_on == Some(false))
+                    {
+                        self.console_push(format!(
+                            "planned ramp dropped — the instrument is no longer \
+                             heading for {} K under control",
+                            ramp.target
+                        ));
+                        self.ramp = None;
+                    }
+                    let planned = self.ramp.map(|r| r.planned(s.at));
                     self.snap = s.clone();
-                    let t_min = self.t0.elapsed().as_secs_f64() / 60.0;
+                    let t_min = s
+                        .at
+                        .duration_since(self.t0)
+                        .map(|d| d.as_secs_f64() / 60.0)
+                        .unwrap_or(0.0); // from before this chart started
                     self.history.push(Sample {
                         t_min,
                         t_a: s.t_a,
                         setpoint: s.setpoint_1,
                         power: s.power_1,
+                        planned,
                     });
-                    // keep ~6 h at 1 Hz
+                    // keep the last ~6 h at one reading per second
                     if self.history.len() > 21_600 {
                         self.history.drain(..self.history.len() - 21_600);
                     }
@@ -731,7 +847,7 @@ impl CryoApp {
                         .power_1
                         .map(|p| format!(" P={p:.0}%"))
                         .unwrap_or_default();
-                    self.csv_row(&(event + &power));
+                    self.csv_sample(&(event + &power), &s);
                 }
                 Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => return,
             }
@@ -760,6 +876,18 @@ impl CryoApp {
                         }
                     }
                     self.console_push(line);
+                }
+                Ok(Progress::Ramp { at, t_from, target, rate_k_per_min }) => {
+                    // a schedule or quick ramp has started a ramp: from
+                    // here on the charts carry its ideal trajectory
+                    self.ramp = Some(PlannedRamp::new(t_from, at, target, rate_k_per_min));
+                    let note = format!(
+                        "planned ramp: {t_from:.1} -> {target} K at {rate_k_per_min:.3} K/min \
+                         ({} min)",
+                        (target - t_from).abs() / rate_k_per_min
+                    );
+                    self.console_push(note.clone());
+                    self.csv_row(&note);
                 }
                 Ok(Progress::Finished(ok)) => {
                     self.console_push(if ok {
@@ -837,7 +965,15 @@ impl eframe::App for CryoApp {
         egui::Panel::left("live")
             .default_size(300.0)
             .min_size(220.0)
-            .show(ui, |ui| self.live_panel(ui));
+            // The panel's content is about as tall as the default window:
+            // a ramp under way adds two rows, and a smaller window takes
+            // height away — either used to push the warm-up button off the
+            // bottom, where nothing could reach it. It scrolls instead.
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.live_panel(ui));
+            });
         egui::Panel::top("charts")
             .resizable(true) // side panels default to resizable; top/bottom don't
             // defaults sized so the schedule has a strip of its own in the
@@ -1058,23 +1194,12 @@ impl CryoApp {
                 ui.separator();
                 ui.checkbox(&mut self.logging_enabled, "CSV log");
                 if ui.button("folder…").clicked() {
-                    if let Some(d) = rfd::FileDialog::new()
-                        .set_title("log folder for the NEXT session")
-                        .set_directory(&self.log_dir)
-                        .pick_folder()
-                    {
-                        self.log_dir = d;
-                        match &self.csv {
-                            Some(_open_log) => self.console_push(format!(
-                                "next session logs to {} (current file keeps going)",
-                                self.log_dir.display()
-                            )),
-                            None => self.console_push(format!(
-                                "log folder set: {}",
-                                self.log_dir.display()
-                            )),
-                        }
-                    }
+                    // the non-blocking picker, like every other dialog.
+                    // This was the one left on the blocking call: for as
+                    // long as it was open the UI thread stood still and
+                    // the log did not get a row (a backlog landed at once
+                    // when it closed)
+                    self.open_dialog(DialogPurpose::ChangeLogFolder);
                 }
                 ui.label(
                     egui::RichText::new(self.log_dir.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())

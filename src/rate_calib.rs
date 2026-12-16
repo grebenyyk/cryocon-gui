@@ -132,23 +132,33 @@ pub fn heating_rate_marks(steps: &[Step], t0: f64) -> (Vec<usize>, bool) {
     (marks, stored_rate_heat)
 }
 
-/// Divide the marked rates by the measured scale, returning a note per
-/// rate that actually changed (a scale of 1.0 changes nothing).
-pub fn correct_rates(steps: &mut [Step], marks: &[usize], scale: f64) -> Vec<String> {
+/// Apply the measured scale to the marked rates *without touching the
+/// plan*: returns what to command instead for each marked `rate` step (by
+/// index), plus a note per rate that actually changed (a scale of 1.0
+/// changes nothing). The steps keep the K/min the user asked for — the
+/// planned trajectory is drawn from those (see `crate::ramp`) — while the
+/// overrides are what actually goes to the instrument.
+pub fn scale_commands(
+    steps: &[Step],
+    marks: &[usize],
+    scale: f64,
+) -> (Vec<(usize, f64)>, Vec<String>) {
+    let mut overrides = Vec::new();
     let mut notes = Vec::new();
     for &i in marks {
-        if let Step::Rate { loop_n: 1, value_k_per_min } = &mut steps[i] {
-            let cmd = *value_k_per_min / scale;
-            if (cmd - *value_k_per_min).abs() > 0.001 {
+        if let Step::Rate { loop_n: 1, value_k_per_min } = &steps[i] {
+            let planned = *value_k_per_min;
+            let cmd = planned / scale;
+            if (cmd - planned).abs() > 0.001 {
                 notes.push(format!(
                     "rate {:.3} -> commanded {:.3} K/min (calibration x{scale:.3})",
-                    *value_k_per_min, cmd
+                    planned, cmd
                 ));
-                *value_k_per_min = cmd;
+                overrides.push((i, cmd));
             }
         }
     }
-    notes
+    (overrides, notes)
 }
 
 // --------------------------------------------------------------------------
@@ -486,26 +496,32 @@ mod tests {
     }
 
     #[test]
-    fn correcting_divides_marked_rates_only() {
+    fn scaling_commands_corrects_marked_rates_and_spares_the_plan() {
         use crate::schedule::parse;
-        let mut steps = parse("rate 1 6\nset 1 250 RampP\nrate 1 3\nset 1 150 RampP\n")
+        // heat 200 -> 250 (rate applies), then cool 250 -> 150 (no mark)
+        let steps = parse("rate 1 6\nset 1 250 RampP\nrate 1 3\nset 1 150 RampP\n")
             .unwrap();
         let (marks, _) = heating_rate_marks(&steps, 200.0);
-        let notes = correct_rates(&mut steps, &marks, 0.84);
+        let (overrides, notes) = scale_commands(&steps, &marks, 0.84);
         assert_eq!(notes.len(), 1);
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0].0, 0); // the heating leg's rate step only
+        assert!((overrides[0].1 - 6.0 / 0.84).abs() < 1e-9);
+        // …while the steps still say what the user wrote
         match &steps[0] {
             Step::Rate { value_k_per_min, .. } => {
-                assert!((value_k_per_min - 6.0 / 0.84).abs() < 1e-9)
+                assert!((*value_k_per_min - 6.0).abs() < 1e-9)
             }
             _ => panic!("not a rate step"),
         }
         match &steps[2] {
-            Step::Rate { value_k_per_min, .. } => assert!((value_k_per_min - 3.0).abs() < 1e-9),
+            Step::Rate { value_k_per_min, .. } => assert!((*value_k_per_min - 3.0).abs() < 1e-9),
             _ => panic!("not a rate step"),
         }
-        // a scale of 1.0 is a no-op (no notes, no changes)
-        let mut steps = parse("rate 1 6\nset 1 250 RampP\n").unwrap();
+        // a scale of 1.0 is a no-op: no notes, no overrides
+        let steps = parse("rate 1 6\nset 1 250 RampP\n").unwrap();
         let (marks, _) = heating_rate_marks(&steps, 200.0);
-        assert!(correct_rates(&mut steps, &marks, 1.0).is_empty());
+        let (overrides, notes) = scale_commands(&steps, &marks, 1.0);
+        assert!(overrides.is_empty() && notes.is_empty());
     }
 }

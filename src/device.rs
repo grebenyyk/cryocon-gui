@@ -21,7 +21,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// A command for the instrument (plus the reply channel for its answer).
 pub struct Request {
@@ -63,6 +63,11 @@ pub enum DeviceReply {
 /// "no sensor connected" case, which the instrument reports as ".......".
 #[derive(Clone, Debug)]
 pub struct Snapshot {
+    /// when the temperature reading was taken. The reading's OWN time,
+    /// taken in the worker: logs and charts must use it, never the moment
+    /// the reading happens to be displayed or written (the UI thread can
+    /// be held up for minutes — see `platform::Awake`).
+    pub at: SystemTime,
     pub t_a: Option<f64>,
     pub t_b: Option<f64>,
     pub setpoint_1: Option<f64>,
@@ -72,19 +77,18 @@ pub struct Snapshot {
     /// documented in AB015). None = query not answered (older firmware);
     /// the app falls back to tracking its own commands in that case.
     pub control_on: Option<bool>,
-    pub when: Instant,
 }
 
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
+            at: SystemTime::now(),
             t_a: None,
             t_b: None,
             setpoint_1: None,
             rate_1: None,
             power_1: None,
             control_on: None,
-            when: Instant::now(), // Instant has no Default; "now" is the sensible start
         }
     }
 }
@@ -296,10 +300,15 @@ impl Worker {
                             Err(RecvTimeoutError::Timeout) => {}
                             Err(RecvTimeoutError::Disconnected) => return,
                         }
-                        // poll once per second when idle
+                        // poll once per second, measured from the START of
+                        // the previous poll. (It used to be measured from
+                        // its end, and six queries take ~0.6 s on a real
+                        // 22C — so "once per second" was really every 1.6 s,
+                        // which is what the first logs showed.)
                         if last_poll.elapsed() >= Duration::from_secs(1) {
+                            last_poll = Instant::now();
                             match c.poll(&events) {
-                                Ok(()) => last_poll = Instant::now(),
+                                Ok(()) => {}
                                 Err(e) => {
                                     let _ = events.send(DeviceEvent::Disconnected(e));
                                     break 'connected;
@@ -475,6 +484,10 @@ impl Connection {
     /// answers "......." is *not* an error: it is a `None` field.
     fn poll_snapshot(&mut self) -> Result<Snapshot, String> {
         let t_a = parse_number(&self.query("INPUT? A")?);
+        // the reading's own time: taken the moment the temperature is in,
+        // before the slower secondary queries (a poll is only complete
+        // ~half a second later on a real 22C)
+        let at = SystemTime::now();
         let t_b = parse_number(&self.query("INPUT? B")?);
         let setpoint_1 = parse_number(&self.query("LOOP 1:SETP?")?);
         let rate_1 = parse_number(&self.query("LOOP 1:RATE?")?);
@@ -484,13 +497,13 @@ impl Connection {
         // simply leaves the state unknown
         let control_on = self.query("CONTROL?").ok().and_then(|s| parse_on_off(&s));
         Ok(Snapshot {
+            at,
             t_a,
             t_b,
             setpoint_1,
             rate_1,
             power_1,
             control_on,
-            when: Instant::now(),
         })
     }
 
@@ -694,5 +707,73 @@ mod tests {
         };
         assert!(lost.addr().is_none());
         assert!(lost.message().starts_with("the instrument stopped answering"), "{}", lost.message());
+    }
+
+    /// A healthy but slow 22C: every answer arrives `delay` late. The real
+    /// instrument needs ~100 ms per query, i.e. ~0.6 s per six-query poll.
+    fn spawn_slow_22c(delay: Duration) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                // EOF = the worker let go; the test is over
+                if matches!(reader.read_line(&mut line), Ok(0)) || line.is_empty() {
+                    return;
+                }
+                std::thread::sleep(delay);
+                let answer = match line.trim().to_ascii_uppercase().as_str() {
+                    "*IDN?" => "Cryo-con,22C,204056,3.39F",
+                    "INPUT? A" => "295.000000K",
+                    "INPUT? B" => ".......",
+                    "LOOP 1:SETP?" => "298.00000K",
+                    "LOOP 1:RATE?" => "25.00000",
+                    "LOOP 1:OUTPWR?" => "0",
+                    "CONTROL?" => "OFF",
+                    _ => "NAK",
+                };
+                if sock
+                    .write_all(format!("{answer}\r\n").as_bytes())
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        });
+        port
+    }
+
+    /// "Once per second" has to mean once per second on a slow instrument
+    /// too: the next poll is due 1 s after the previous one *started*. It
+    /// used to be due 1 s after it finished, which made the real cadence
+    /// 1.6 s — the logs of every session showed it.
+    #[test]
+    fn polls_keep_a_one_second_cadence_on_a_slow_instrument() {
+        let port = spawn_slow_22c(Duration::from_millis(100));
+        let (req_tx, req_rx) = std::sync::mpsc::channel();
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+        Worker::spawn("127.0.0.1".into(), port, req_rx, ev_tx);
+        let mut stamps = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while stamps.len() < 6 && Instant::now() < deadline {
+            if let Ok(DeviceEvent::Snapshot(s)) = ev_rx.recv_timeout(Duration::from_millis(500)) {
+                stamps.push(s.at);
+            }
+        }
+        let _ = req_tx.send(Request {
+            cmd: DeviceCmd::Shutdown,
+            reply: std::sync::mpsc::channel().0,
+        });
+        assert_eq!(stamps.len(), 6, "not enough polls in 15 s");
+        let mut gaps: Vec<f64> = stamps
+            .windows(2)
+            .map(|w| w[1].duration_since(w[0]).unwrap().as_secs_f64())
+            .collect();
+        gaps.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median = gaps[gaps.len() / 2];
+        assert!(median < 1.35, "poll cadence {median:.2} s: {gaps:?}");
+        assert!(median > 0.9, "faster than intended: {median:.2} s: {gaps:?}");
     }
 }

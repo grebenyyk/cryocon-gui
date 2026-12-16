@@ -10,3 +10,10 @@ egui = "0.36.2"
 egui_plot = "0.37.0"
 pollster = "0.4"
 rfd = "0.17.2"
+
+# keeps macOS from throttling the app ("App Nap") while it is connected to
+# the instrument; see src/platform.rs. Both are already in the dependency
+# tree (via eframe and rfd), so this costs no extra compilation.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSProcessInfo", "NSString"] }

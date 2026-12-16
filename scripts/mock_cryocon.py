@@ -17,6 +17,12 @@ schedule command can be tested quickly. RampP/RampT loops ramp properly:
 an internal setpoint advances toward the commanded one at the loop's
 rate K/min and the plant chases that. State changes are printed to the
 console.
+
+The instrument's own data logger is emulated too (DLOG commands, User's
+Guide "Data Logging Commands"): a circular buffer of 1365 time-stamped
+samples of both inputs, taken at DLOG:INTERVAL seconds while DLOG:STATE is
+ON — independent of any client, like on the real unit. read_dlog.py reads
+it back.
 """
 
 import os
@@ -65,6 +71,11 @@ class State:
         # toward 'setpt' at 'rate' K/min; the plant chases it
         for lp in self.loops.values():
             lp["int_sp"] = self.channels[lp["source"][-1]]
+        # the instrument's own data log: (unix time, ChA, ChB) records
+        self.dlog = []
+        self.dlog_on = False
+        self.dlog_interval = 5.0      # s, the front panel's default
+        self.dlog_next = 0.0          # wall-clock time of the next record
 
     def _thermal_point(self, ch):
         """(target_K, tau_s) for a channel.
@@ -112,6 +123,19 @@ class State:
                 t += (target - t) * (dt / tau)
                 t += random.uniform(-0.01, 0.01)
                 self.channels[ch] = t
+
+    def dlog_tick(self, now):
+        """Take data-log records that are due (called ~4x per second)."""
+        with self.lock:
+            if not self.dlog_on:
+                return
+            if self.dlog_next == 0.0:
+                self.dlog_next = now
+            while self.dlog_next <= now:
+                self.dlog.append((self.dlog_next, self.channels["A"], self.channels["B"]))
+                self.dlog_next += self.dlog_interval
+            # circular: the newest 1365 records survive
+            del self.dlog[:-1365]
 
     def power_pct(self, loop):
         """Heater output, %. A heater cannot cool: above the setpoint it
@@ -365,6 +389,42 @@ def handle_command(line):
         print("[state] control -> OFF")
         return None
 
+    if up[0] == "DLOG":
+        # DLOG:STATE {ON|OFF}  DLOG:INTERVAL <s>  DLOG:COUNT?  DLOG:RESET
+        # DLOG:CLEAR  and DLOG? = the whole buffer, one record per line,
+        # "<#>, MM/DD/YYYY, HR:MN,SC, ChA, ChB", ended by a lone ";"
+        key = next((k for k in up[1:] if k != "?"), "")
+        arg = val_after(key) if key else None
+        if key.startswith("STATE"):
+            if q or arg is None:
+                return "ON" if STATE.dlog_on else "OFF"
+            with STATE.lock:
+                STATE.dlog_on = arg.upper() == "ON"
+                STATE.dlog_next = 0.0   # the first record is due at once
+            print("[state] data log -> %s" % ("ON" if STATE.dlog_on else "OFF"))
+            return None
+        if key.startswith("INTERVAL"):
+            if q or arg is None:
+                return "%d" % int(STATE.dlog_interval)
+            with STATE.lock:
+                STATE.dlog_interval = max(1.0, float(arg))
+            return None
+        if key.startswith("COUNT"):
+            return "%d" % len(STATE.dlog)
+        if key.startswith("RESET") or key.startswith("CLEAR"):
+            with STATE.lock:
+                STATE.dlog.clear()
+            return None
+        if q:
+            recs = []
+            for n, (t, a, b) in enumerate(STATE.dlog):
+                lt = time.localtime(t)
+                recs.append("%d, %s, %s, %.3f, %s" % (
+                    n + 1, time.strftime("%m/%d/%Y", lt), time.strftime("%H:%M:%S", lt),
+                    a, b))
+            return "\r\n".join(recs + [";"])
+        return None
+
     if up[0] == "SYSTEM" and len(up) > 1:
         if up[1].startswith("LOCK"):
             print("[state] system lock %s" % " ".join(t for t in up[2:] if t != "?"))
@@ -497,6 +557,7 @@ def main():
         dt = max(0.0, min(now - last, 1.0))
         STATE.tick(dt)
         last = now
+        STATE.dlog_tick(time.time())
 
 
 if __name__ == "__main__":

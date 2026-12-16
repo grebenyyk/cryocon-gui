@@ -116,7 +116,10 @@ impl CryoApp {
         }
     }
 
-    /// Launch a run, dividing its heating rates by `scale`.
+    /// Launch a run. The commanded rates of heating legs are divided by
+    /// `scale` (the firmware's ramp-scale correction) — as *overrides*, so
+    /// that the plan keeps the rate that was asked for and only the
+    /// instrument sees the corrected number.
     fn launch_run(&mut self, run: PendingRun, scale: f64) {
         match run {
             PendingRun::Quick { rate, target } => {
@@ -141,20 +144,27 @@ impl CryoApp {
                 if engage {
                     steps.push(Step::Control);
                 }
-                steps.push(Step::Rate { loop_n: 1, value_k_per_min: cmd });
+                let rate_step = steps.len(); // what the override refers to
+                steps.push(Step::Rate { loop_n: 1, value_k_per_min: rate });
                 steps.push(Step::Set { loop_n: 1, value: target, typ: Some("RampP".into()) });
-                self.start_steps(steps);
+                let overrides = if (cmd - rate).abs() > 0.001 {
+                    vec![(rate_step, cmd)]
+                } else {
+                    Vec::new()
+                };
+                self.start_steps(steps, overrides, true);
             }
-            PendingRun::Schedule { mut steps } => {
+            PendingRun::Schedule { steps } => {
                 // recompute the marks at launch time: the temperature may
                 // have moved during the calibration leg
                 let t = self.snap.t_a.unwrap_or(0.0);
                 let (marks, _) = rate_calib::heating_rate_marks(&steps, t);
-                for note in rate_calib::correct_rates(&mut steps, &marks, scale) {
+                let (overrides, notes) = rate_calib::scale_commands(&steps, &marks, scale);
+                for note in notes {
                     self.console_push(note.clone());
                     self.csv_row(&note);
                 }
-                if self.start_steps(steps) {
+                if self.start_steps(steps, overrides, true) {
                     self.console_push("schedule starting".into());
                 }
             }
@@ -455,6 +465,9 @@ impl CryoApp {
             }
         };
         let (tx, rx) = std::sync::mpsc::channel();
+        // the leg's out-and-back ramps are a measurement, not the user's
+        // schedule: nothing of them may linger as a planned line
+        self.ramp = None;
         let abort = std::sync::Arc::new(AtomicBool::new(false));
         rate_calib::spawn(leg, req_tx, tx, abort.clone());
         self.console_push("rate calibration starting (out-and-back leg)".into());

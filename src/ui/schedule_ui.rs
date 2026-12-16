@@ -176,9 +176,17 @@ impl CryoApp {
 
     /// Shared runner start for real runs — the schedule editor and the
     /// quick-ramp panels both funnel through here, so abort, console and
-    /// CSV logging behave identically. Returns false (with a console
-    /// ERROR) when there is no connection.
-    pub fn start_steps(&mut self, steps: Vec<schedule::Step>) -> bool {
+    /// CSV logging behave identically. `rate_overrides` is what to send
+    /// instead of individual `rate` steps (the firmware's ramp-scale
+    /// correction); `report_ramps` makes ramping sets announce themselves
+    /// so the UI can draw the plan. Returns false (with a console ERROR)
+    /// when there is no connection.
+    pub fn start_steps(
+        &mut self,
+        steps: Vec<schedule::Step>,
+        rate_overrides: schedule::RateOverrides,
+        report_ramps: bool,
+    ) -> bool {
         let req_tx = match &self.link {
             Some(link) => link.req_tx.clone(),
             None => {
@@ -193,6 +201,8 @@ impl CryoApp {
             req_tx,
             prog_tx,
             self.max_setpoint,
+            rate_overrides,
+            report_ramps,
         ));
         self.prog_rx = Some(prog_rx);
         true

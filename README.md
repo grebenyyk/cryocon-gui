@@ -16,7 +16,19 @@ Features:
   a previous client → power-cycle it). A link that stops answering
   mid-session is dropped within ~3 s and said so — never a green lamp over
   empty polls.
-- live charts (T + setpoint; heater power) — all panels drag-resizable
+- one reading per second (measured from the start of the previous one, so
+  a slow instrument does not stretch the cadence), and while connected the
+  app asks macOS not to throttle it (a "user-initiated activity"): with
+  the window covered, the system used to suspend its timers — "App Nap" —
+  while sampling went on unseen.
+- live charts (T + setpoint; heater power) — all panels drag-resizable;
+  an optional **link x-axes** keeps both charts on the same time range
+- **the planned ramp**: while a ramp is under way the app shows where the
+  temperature *should* be now if the instrument kept the rate that was
+  asked for — a dashed line in the chart and `planned now` /
+  `… behind the plan` in the live panel. The controller itself only
+  reports the final target. The plan is dropped when control goes off or
+  the setpoint is changed elsewhere.
 - schedule editor & runner with the same grammar as `cryocon.sh`
   (`control / stop / set / rate / wait / stable / log`)
 - quick-ramp panels: "go to T in N minutes" (rate derived from the live
@@ -26,12 +38,16 @@ Features:
   never saturated). Before any run that heats at a commanded rate, the
   app offers to measure the scale with a short out-and-back leg (probe
   at 4–12 K/min, span-based slope fit, heater-saturation aware) and
-  divides the planned rates by it, so ramps actually move at the
-  requested K/min. It refuses to calibrate while the temperature is
-  still drifting or control is off; cooling legs are never corrected.
+  divides the commanded rates by it, so ramps actually move at the
+  requested K/min — the *planned* line keeps the rate you wrote. It
+  refuses to calibrate while the temperature is still drifting or control
+  is off. Cooling legs are not corrected: the same factor showed up there
+  too on 2026-12-15 (a 60-minute cooldown took 71), so an uncalibrated
+  cooling schedule runs ~19 % long — the planned line makes that visible.
 - CSV logging compatible with the bash toolchain (`match_temps.py`,
   `plot_ramp.py`); schedule runs, quick ramps and calibrations all land
-  in the same log
+  in the same log. Every reading is stamped with the moment it was taken,
+  never with the moment the row happens to be written.
 - keyboard: `Return` applies the manual setpoint and fires the quick-ramp
   panels, `⌘Return` runs the schedule from the editor; in every dialog
   `Return` accepts the primary action (confirm jump, calibrate & run, …)
@@ -51,9 +67,10 @@ and the same CSV log format, so they stay interchangeable:
 | script | purpose |
 |---|---|
 | `cryocon.sh` | headless schedule runner — the GUI's sibling; ideal for overnight runs (`./cryocon.sh schedule.txt`) |
-| `mock_cryocon.py` | offline simulator of the 22C (web + command port, RampP ramp engine incl. the ~0.84× firmware quirk) — run it, then connect the GUI to `127.0.0.1:15000` |
+| `mock_cryocon.py` | offline simulator of the 22C (web + command port, RampP ramp engine incl. the ~0.84× firmware quirk, data log) — run it, then connect the GUI to `127.0.0.1:15000` |
 | `plot_ramp.py` | plot temperature vs time from any cryocon CSV log (safe on a file still being written) |
 | `match_temps.py` | assign interpolated temperatures to spectra by timestamp (joins a cryocon log with a spectra manifest CSV) |
+| `read_dlog.py` | read the controller's *own* data log (`DLOG?`) into a CSV — readings taken by the instrument with no computer attached, e.g. to compare a ramp with and without the app polling (`python3 scripts/read_dlog.py [host[:port]] [-o out.csv]`; disconnect the GUI first) |
 | `probe_cryocon.sh` | read-only first-contact checklist: pages, command port, control/OTD/line-freq/max-setpoint queries (`./probe_cryocon.sh [host] [tcp-port]`) |
 | `make_icon.swift` | regenerate the app icon (snowflake + temperature trace, vector CoreGraphics) → `assets/AppIcon.icns` (`swift scripts/make_icon.swift`) |
 

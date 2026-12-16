@@ -1,9 +1,10 @@
 //! Left panel: live readout tiles, manual setpoint control, safety
 //! settings; and the two central charts (temperature, heater power).
 
-use super::{CryoApp, BLUE, GREEN, INK2, LinkState, MUTED, ORANGE, RED, TYPES};
+use super::{CryoApp, BLUE, GREEN, INK2, LinkState, MUTED, ORANGE, RED, TYPES, VIOLET};
 use super::rate_gate::PendingRun;
-use egui_plot::{Legend, Line, Plot, PlotPoint, PlotResponse};
+use egui_plot::{Legend, Line, LineStyle, Plot, PlotPoint, PlotResponse};
+use std::time::SystemTime;
 
 /// One line of help per loop type (hover the dropdown entries).
 /// Wording per the Model 22C User's Guide (control types table).
@@ -42,6 +43,53 @@ impl CryoApp {
         big_tile(ui, "setpoint 1", self.snap.setpoint_1, "K", INK2);
         big_tile(ui, "heater power", self.snap.power_1, "%", ORANGE);
         small_row(ui, "ramp rate", self.snap.rate_1, "K/min");
+        // The plan, while a ramp is under way: 'setpoint 1' above is only
+        // where the ramp ends. This is where it should be *now* — and how
+        // far the measured temperature is from it. Kept to two short rows:
+        // the panel has no height to spare.
+        if let (Some(ramp), Some(t)) = (self.ramp, self.snap.t_a) {
+            let planned = ramp.planned(self.snap.at);
+            let behind = ramp.behind_k(self.snap.at, t);
+            let (status, help) = if behind.abs() < 0.05 {
+                ("on schedule".to_string(), String::new())
+            } else if behind > 0.0 {
+                (
+                    format!("{behind:.1} K behind the plan"),
+                    "the temperature still has this far to go to be where the \
+                     schedule says"
+                        .to_string(),
+                )
+            } else {
+                (
+                    format!("{} K ahead of the plan", -behind),
+                    "the temperature is further along than the schedule asked \
+                     for (a cooling cryostat gets held back by the heater)"
+                        .to_string(),
+                )
+            };
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("planned now").color(MUTED));
+                ui.label(
+                    egui::RichText::new(format!("{planned:.2} K"))
+                        .strong()
+                        .color(VIOLET),
+                )
+                .on_hover_text(format!(
+                    "where the temperature should be now if the instrument kept \
+                     the rate that was asked for ({:.3} K/min), starting from \
+                     where it was when the set command went out. A growing \
+                     'behind' means the ramp is not keeping the schedule (the \
+                     firmware of this unit glides at ~0.84x the commanded rate \
+                     unless the rate was calibrated). The plan is dropped when \
+                     control goes off or the setpoint is changed elsewhere.",
+                    ramp.rate_k_per_min
+                ));
+            });
+            let status_label = ui.label(egui::RichText::new(status).color(INK2));
+            if !help.is_empty() {
+                status_label.on_hover_text(help);
+            }
+        }
         ui.label(
             egui::RichText::new("input B: no sensor").color(MUTED),
         )
@@ -132,8 +180,11 @@ impl CryoApp {
             egui::RichText::new("OTD on this instrument: 300 K, DISABLED").color(MUTED),
         )
         .on_hover_text(
-            "the over-temperature disconnect is switched off — that is why \
-             the default max setpoint equals its threshold",
+            "the over-temperature disconnect is switched off, so 'max setpoint' is \
+             the only limit above room temperature — a guard against typos (3400 \
+             for 340), not a working limit. Enabling the OTD as a hardware backstop \
+             is worth considering, but raise its threshold first: at 300 K it would \
+             cut the heater in the middle of a 340 K run.",
         );
 
         // ---- warm up (end of day) --------------------------------------
@@ -298,10 +349,14 @@ impl CryoApp {
     pub fn charts(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.heading("charts");
+            ui.checkbox(&mut self.link_x, "link x-axes").on_hover_text(
+                "both charts show the same time range: zoom, pan or \
+                 double-click ('auto') in either one and the other follows",
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("clear").clicked() {
                     self.history.clear();
-                    self.t0 = std::time::Instant::now();
+                    self.t0 = SystemTime::now();
                 }
                 if ui
                     .small_button("new session")
@@ -327,41 +382,69 @@ impl CryoApp {
             .iter()
             .filter_map(|s| s.setpoint.map(|v| [s.t_min, v]))
             .collect();
+        // the plan: only the moments during which a ramp was under way
+        let plan: Vec<[f64; 2]> = self
+            .history
+            .iter()
+            .filter_map(|s| s.planned.map(|v| [s.t_min, v]))
+            .collect();
         let pw: Vec<[f64; 2]> = self
             .history
             .iter()
             .filter_map(|s| s.power.map(|v| [s.t_min, v]))
             .collect();
 
-        // the plots share the charts panel's height (temperature gets the
-        // larger share), so dragging the panel's bottom edge resizes both
+        // The plots share the charts panel's height (temperature gets the
+        // larger share), so dragging the panel's bottom edge resizes both.
+        // 'link x-axes' puts both in one axis-link group — egui_plot then
+        // keeps their time ranges (and their auto-fit state) identical.
         let avail = ui.available_height();
-        let t_resp = Plot::new("temperature")
+        let x_only = egui::Vec2b::new(true, false);
+        let mut temperature = Plot::new("temperature")
             .legend(Legend::default())
             .height((avail * 0.55).max(130.0))
             .x_axis_label("elapsed, min")
-            .y_axis_label("K")
-            .show(ui, |p| {
-                if !t.is_empty() {
-                    p.line(Line::new("temperature A", t).color(BLUE).width(2.0));
-                }
-                if !sp.is_empty() {
-                    p.line(Line::new("setpoint", sp).color(MUTED).width(1.6));
-                }
-            });
+            .y_axis_label("K");
+        if self.link_x {
+            temperature = temperature.link_axis("charts-time", x_only);
+        }
+        let t_resp = temperature.show(ui, |p| {
+            if !t.is_empty() {
+                p.line(Line::new("temperature A", t).color(BLUE).width(2.0));
+            }
+            if !sp.is_empty() {
+                p.line(Line::new("setpoint", sp).color(MUTED).width(1.6));
+            }
+            if !plan.is_empty() {
+                p.line(
+                    Line::new("planned", plan)
+                        .color(VIOLET)
+                        .width(2.0)
+                        .style(LineStyle::dashed_loose()),
+                );
+            }
+        });
         cursor_readout(ui, &t_resp, |v| {
             format!("t {:.1} min   T {:.2} K", v.x, v.y)
         });
-        let p_resp = Plot::new("power")
+        // NB: built only now. Its height is "whatever is left", and that
+        // must be measured AFTER the temperature plot has been laid out —
+        // measured before, it asked for the whole panel, the content
+        // overflowed, and the resizable panel grew to swallow the schedule
+        // and the console.
+        let mut power = Plot::new("power")
             .legend(Legend::default())
             .height(ui.available_height().max(100.0))
             .x_axis_label("elapsed, min")
-            .y_axis_label("%")
-            .show(ui, |p| {
-                if !pw.is_empty() {
-                    p.line(Line::new("heater power", pw).color(ORANGE).width(1.8));
-                }
-            });
+            .y_axis_label("%");
+        if self.link_x {
+            power = power.link_axis("charts-time", x_only);
+        }
+        let p_resp = power.show(ui, |p| {
+            if !pw.is_empty() {
+                p.line(Line::new("heater power", pw).color(ORANGE).width(1.8));
+            }
+        });
         cursor_readout(ui, &p_resp, |v| {
             format!("t {:.1} min   P {:.1} %", v.x, v.y)
         });
