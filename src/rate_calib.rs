@@ -1,17 +1,21 @@
-//! Live rate calibration for RampP ramps.
+//! How fast this instrument really ramps — and which schedule rates to
+//! correct for it.
 //!
-//! This unit's 22C firmware (fw 3.39F) advances its internal setpoint at
-//! ~0.84x the commanded rate (measured 2026-09-30 at four commanded
-//! rates, heater never saturated). Instead of trusting that constant,
-//! the app can measure the scale right before a rate-bearing run:
-//! a short out-and-back leg — heat a few K, fit the actual slope, glide
-//! back — after which the planned rates are divided by the measured
-//! scale so the *actual* slope matches what was asked for.
+//! The 22C's firmware (3.39F) advances a ramp at a fixed fraction of the
+//! commanded rate: 0.84 on this unit, heating and cooling alike, in every
+//! ramp ever logged. The app relies on that as a *setting*
+//! (`settings::Settings::ramp_scale`) and divides commanded rates by it
+//! ([`ramp_rate_marks`], [`scale_commands`]). What is left of "calibration"
+//! is only an explicit check — an out-and-back leg (heat a known span at a
+//! probe rate, fit the actual slope, glide back: [`plan_measurement`],
+//! [`spawn`]) for the day the controller or its firmware changes.
 //!
-//! The pure functions ([`plan_leg`], [`fit_slope`],
-//! [`heating_rate_marks`]) are unit-tested; the leg itself runs on its
-//! own thread ([`spawn`]), talking to the device through the same
-//! request channel as everything else.
+//! Why nothing is measured before a ramp any more: the leg is itself a
+//! short ramp, and the first one to three minutes of any ramp are a
+//! transient — from a plateau the temperature first dips and then catches
+//! up faster than the ramp; from base temperature the loop rings while it
+//! accelerates. A two-minute leg measured that transient instead of the
+//! steady slope, and came out far from the truth.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -24,16 +28,14 @@ use crate::schedule::Step;
 // Planning (pure)
 // --------------------------------------------------------------------------
 
-/// Plan for the out-and-back calibration leg (temperatures in K).
+/// Plan for the measurement's out-and-back leg (temperatures in K).
 #[derive(Clone, Debug)]
 pub struct LegPlan {
     /// where the leg begins (= where it returns to)
     pub t_start: f64,
     /// the top of the out leg: t_start + delta
     pub leg_target: f64,
-    /// the run's own planned rate (kept for the popup text)
-    pub rate_plan: f64,
-    /// commanded K/min for the out leg (the *probe* rate — see plan_leg)
+    /// commanded K/min for the out leg (the probe rate)
     pub rate_cmd: f64,
     /// commanded K/min for the glide back down
     pub return_rate: f64,
@@ -41,34 +43,26 @@ pub struct LegPlan {
     pub max_sp: f64,
 }
 
-/// Pick a leg for a planned heating ramp of `rate` K/min starting near
-/// `t_now`. The leg does NOT probe at the plan's own rate: the measured
-/// scale was rate-independent across 3-12 K/min (2026-09-30, four
-/// commanded rates), so every leg probes inside that band whatever the
-/// plan asks — that keeps the out leg inside the 2-3 min budget even
-/// for violent plans (a 50 K/min probe would cross its own span before
-/// a fit were possible). `None` when there is not enough headroom below
-/// `max_setpoint`.
-pub fn plan_leg(rate: f64, t_now: f64, max_setpoint: f64) -> Option<LegPlan> {
-    if rate <= 0.0 {
-        return None;
-    }
-    let probe = rate.clamp(4.0, 12.0);
-    // 0.84 is our best prior for how far a commanded ramp actually
-    // moves; two minutes at that estimate, clamped to a sane span
-    let delta = (0.84 * probe * 2.0).clamp(5.0, 15.0);
-    // the whole out leg must stay under the max-setpoint clamp
-    let headroom = max_setpoint - 1.0 - t_now;
-    let delta = delta.min(headroom);
-    if delta < 3.0 {
+/// How far the out leg has to go for a measurement, in K: through the
+/// start transient, then a stretch of steady slope to fit, and a little
+/// to spare — at the pace the probe is expected to actually move.
+pub fn measurement_span_k() -> f64 {
+    crate::settings::DEFAULT_RAMP_SCALE * PROBE_RATE * TRANSIENT_S / 60.0 + MIN_FIT_DT_K + 2.0
+}
+
+/// Plan a measurement for an instrument currently near `t_now`: heat at
+/// the probe rate until there is a stretch of steady slope to fit, then
+/// glide back. `None` when there is not enough room below `max_setpoint`
+/// for the transient plus that stretch.
+pub fn plan_measurement(t_now: f64, max_setpoint: f64) -> Option<LegPlan> {
+    if max_setpoint - 1.0 - t_now < measurement_span_k() {
         return None;
     }
     Some(LegPlan {
         t_start: t_now,
-        leg_target: t_now + delta,
-        rate_plan: rate,
-        rate_cmd: probe,
-        return_rate: (2.0 * probe).clamp(8.0, 25.0),
+        leg_target: t_now + measurement_span_k(),
+        rate_cmd: PROBE_RATE,
+        return_rate: RETURN_RATE,
         max_sp: max_setpoint,
     })
 }
@@ -103,37 +97,37 @@ pub fn fit_slope(points: &[(f64, f64)]) -> Option<(f64, f64)> {
     Some((slope, r2))
 }
 
-/// Which `rate 1` steps drive a *heating* leg, given the run starts at
-/// `t0`? Rates consumed by a cooling set are left alone — only heating
-/// legs get corrected (the scale was measured on heating). The bool
-/// reports a heating `set` that rides the instrument's stored rate (no
-/// `rate` step in front of it) — such a leg cannot be corrected.
-pub fn heating_rate_marks(steps: &[Step], t0: f64) -> (Vec<usize>, bool) {
-    let mut t = t0;
+/// Which `rate 1` steps feed a ramping `set` — heating or cooling alike,
+/// the firmware's scale being the same in both directions. The bool
+/// reports a ramping `set` that has no `rate` step in front of it: it
+/// rides whatever rate the instrument still has stored, and the app
+/// cannot tell what was meant by that — such a leg is not corrected.
+pub fn ramp_rate_marks(steps: &[Step]) -> (Vec<usize>, bool) {
     let mut pending: Option<usize> = None;
     let mut marks = Vec::new();
-    let mut stored_rate_heat = false;
+    let mut stored_rate_ramp = false;
     for (i, step) in steps.iter().enumerate() {
         match step {
             Step::Rate { loop_n: 1, .. } => pending = Some(i),
-            Step::Set { loop_n: 1, value, .. } => {
-                if *value > t + 0.5 {
-                    match pending {
-                        Some(idx) => marks.push(idx),
-                        None => stored_rate_heat = true,
-                    }
+            Step::Set { loop_n: 1, typ, .. } => {
+                // only a ramping loop glides at the loop's rate; a set
+                // without a type keeps whatever mode the loop is in
+                let ramping = typ.as_deref().is_some_and(crate::ramp::is_ramp_type);
+                match (ramping, pending) {
+                    (true, Some(idx)) => marks.push(idx),
+                    (true, None) => stored_rate_ramp = true,
+                    _ => {}
                 }
-                t = *value; // approximate the plant position after this set
                 pending = None; // the rate was consumed (or orphaned)
             }
             _ => {}
         }
     }
-    (marks, stored_rate_heat)
+    (marks, stored_rate_ramp)
 }
 
-/// Apply the measured scale to the marked rates *without touching the
-/// plan*: returns what to command instead for each marked `rate` step (by
+/// Apply the ramp scale to the marked rates *without touching the plan*:
+/// returns what to command instead for each marked `rate` step (by
 /// index), plus a note per rate that actually changed (a scale of 1.0
 /// changes nothing). The steps keep the K/min the user asked for — the
 /// planned trajectory is drawn from those (see `crate::ramp`) — while the
@@ -151,8 +145,7 @@ pub fn scale_commands(
             let cmd = planned / scale;
             if (cmd - planned).abs() > 0.001 {
                 notes.push(format!(
-                    "rate {:.3} -> commanded {:.3} K/min (calibration x{scale:.3})",
-                    planned, cmd
+                    "ramp scale x{scale:.3}: rate {planned:.3} -> commanded {cmd:.3} K/min"
                 ));
                 overrides.push((i, cmd));
             }
@@ -165,7 +158,7 @@ pub fn scale_commands(
 // The leg (runs on its own thread)
 // --------------------------------------------------------------------------
 
-/// What the calibration thread reports back to the UI.
+/// What the measurement thread reports back to the UI.
 pub enum CalibMsg {
     Status(String),
     /// the leg is about to command the instrument for the first time
@@ -175,25 +168,35 @@ pub enum CalibMsg {
     Done(Result<f64, String>),
 }
 
-// Time budget knobs — consts so the popup can quote them.
-/// samples before this elapsed time are ignored: the plant is still
-/// catching up with the glide when the ramp starts
-pub const TRANSIENT_S: f64 = 20.0;
-/// samples after the transient needed for a trustworthy fit (the leg
-/// polls once a second, so this is also a minimum duration)
-pub const MIN_FIT_PTS: usize = 8;
+// The leg's time budget — consts so that the UI can quote them.
+/// commanded K/min for the out leg. Deliberately gentle: a probe near
+/// room temperature easily pegs the heater (on 2026-12-15 it sat at 98 %
+/// above ~263 K already at 3.1 K/min actual), and a saturated heater
+/// measures the cryostat, not the firmware.
+pub const PROBE_RATE: f64 = 4.0;
+/// commanded K/min for the glide back down
+pub const RETURN_RATE: f64 = 8.0;
+/// samples before this elapsed time are ignored. A ramp needs one to
+/// three minutes to reach its steady slope — from a plateau the
+/// temperature first dips and then catches up, from base temperature the
+/// loop rings while it accelerates (both are in the session logs). The
+/// 20 s this used to be is the whole reason short legs "calibrated
+/// wrong": they fitted the transient.
+pub const TRANSIENT_S: f64 = 120.0;
+/// samples after the transient needed for a trustworthy fit
+pub const MIN_FIT_PTS: usize = 20;
 /// the temperature span the fit window must cover — the real quality
-/// criterion (2 K at any probe rate dwarfs the 0.01 K sensor noise)
-pub const MIN_FIT_DT_K: f64 = 2.0;
+/// criterion (far above the 0.01 K sensor noise at any probe rate)
+pub const MIN_FIT_DT_K: f64 = 4.0;
 /// hard caps so a stuck leg cannot run forever
-pub const OUT_TIMEOUT_S: f64 = 300.0;
-pub const BACK_TIMEOUT_S: u64 = 300;
+pub const OUT_TIMEOUT_S: f64 = 480.0;
+pub const BACK_TIMEOUT_S: u64 = 360;
 /// a leg anchored while the temperature is still moving fast measures
-/// momentum, not the ramp — refuse above this drift (the slowest probe
-/// moves at ~3.4 K/min actual, so 2 K/min of drift is already poison)
+/// momentum, not the ramp — refuse above this drift (the probe moves at
+/// ~3.4 K/min actual, so 2 K/min of drift is already poison)
 pub const MAX_DRIFT_KMIN: f64 = 2.0;
 
-/// Spawn the calibration leg. Always sends exactly one
+/// Spawn the measurement leg. Always sends exactly one
 /// [`CalibMsg::Done`] at the end (unless the receiver is gone).
 pub fn spawn(
     leg: LegPlan,
@@ -202,12 +205,12 @@ pub fn spawn(
     abort: std::sync::Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
-        .name("rate-calibration".into())
+        .name("ramp-scale-measurement".into())
         .spawn(move || {
             let outcome = run_leg(&leg, &requests, &msg, &abort);
             let _ = msg.send(CalibMsg::Done(outcome));
         })
-        .expect("failed to spawn calibration thread")
+        .expect("failed to spawn the measurement thread")
 }
 
 // one synchronous request to the device worker (same pattern as the
@@ -246,7 +249,7 @@ fn run_leg(
     };
     if snap.control_on == Some(false) {
         return Err(
-            "loops are OFF — engage control before calibrating (the leg \
+            "loops are OFF — engage control before measuring (the leg \
              must heat)"
                 .into(),
         );
@@ -274,7 +277,7 @@ fn run_leg(
             match ask(requests, DeviceCmd::Poll) {
                 DeviceReply::Snapshot(s) => {
                     if s.control_on == Some(false) {
-                        return Err("control went OFF — calibration abandoned".into());
+                        return Err("control went OFF — measurement abandoned".into());
                     }
                     if let Some(t) = s.t_a {
                         pts.push((watch.elapsed().as_secs_f64(), t));
@@ -288,7 +291,7 @@ fn run_leg(
             if drift.abs() > MAX_DRIFT_KMIN {
                 return Err(format!(
                     "temperature is moving at {drift:+.1} K/min — let it \
-                     settle near a setpoint (or STOP) before calibrating"
+                     settle near a setpoint (or STOP) before measuring"
                 ));
             }
         }
@@ -336,7 +339,7 @@ fn run_leg(
         if ctl == Some(false) {
             // someone hit STOP mid-leg: there is nothing to glide back
             // with, so just give up honestly
-            return Err("control went OFF mid-leg — calibration abandoned".into());
+            return Err("control went OFF mid-leg — measurement abandoned".into());
         }
         let el = started.elapsed().as_secs_f64();
         pts.push((el, t));
@@ -346,7 +349,7 @@ fn run_leg(
         }
         if p >= 99.0 {
             // the heater pegged: the slope is capability-limited, not
-            // firmware-limited — calibrating makes no sense here
+            // firmware-limited — measuring the firmware makes no sense here
             saturated = true;
         }
         // fit candidates: samples after the initial transient
@@ -362,7 +365,8 @@ fn run_leg(
         if saturated && el > TRANSIENT_S + 5.0 {
             outcome = Err(format!(
                 "heater saturated at {p:.0}% — the commanded rate exceeds \
-                 what this temperature band can do; no calibration possible"
+                 what this temperature band can do; no measurement is \
+                 possible here (try again at a lower temperature)"
             ));
             break;
         }
@@ -443,31 +447,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn leg_span_follows_rate_with_clamps() {
-        // 6 K/min probes at 6: 0.84*6*2 = 10.08 K of span
-        let leg = plan_leg(6.0, 200.0, 300.0).unwrap();
-        assert!((leg.leg_target - 200.0 - 10.08).abs() < 0.01);
-        assert_eq!(leg.return_rate, 12.0);
-        // slow plans probe at the 4 K/min floor: 0.84*4*2 = 6.72 K
-        let leg = plan_leg(1.0, 200.0, 300.0).unwrap();
-        assert!((leg.leg_target - 206.72).abs() < 0.01);
-        assert_eq!(leg.rate_cmd, 4.0);
-        assert_eq!(leg.rate_plan, 1.0);
-        // violent plans probe at the 12 K/min ceiling — never AT the
-        // plan rate, or the leg would outrun its own span
-        let leg = plan_leg(57.0, 200.0, 300.0).unwrap();
-        assert_eq!(leg.rate_cmd, 12.0);
-        assert_eq!(leg.rate_plan, 57.0);
-        assert!((leg.leg_target - 215.0).abs() < 0.01); // span capped at 15 K
-        assert_eq!(leg.return_rate, 24.0);
+    fn a_measurement_needs_room_for_the_transient_and_the_fit() {
+        // the probe should move at 0.84 x 4 = 3.36 K/min: two minutes of
+        // transient (6.72 K), 4 K of steady slope, and 2 K to spare
+        let leg = plan_measurement(200.0, 350.0).unwrap();
+        assert!((leg.leg_target - 200.0 - 12.72).abs() < 0.01);
+        assert_eq!(leg.rate_cmd, PROBE_RATE);
+        assert_eq!(leg.return_rate, RETURN_RATE);
+        // …and is refused when the max setpoint is closer than that
+        assert!(plan_measurement(340.0, 350.0).is_none());
+        assert!(plan_measurement(298.0, 350.0).is_some());
     }
 
-    #[test]
-    fn leg_needs_headroom_below_the_max_setpoint() {
-        assert!(plan_leg(6.0, 250.0, 300.0).is_some());
-        assert!(plan_leg(6.0, 297.5, 300.0).is_none());
-        assert!(plan_leg(-1.0, 250.0, 300.0).is_none());
-    }
+    // The transient cut must be longer than any start transient in the
+    // logs: the 20 s it used to be sat squarely inside the dip-and-catch-up
+    // phase of a ramp started from a plateau, and inside the ringing of one
+    // started from base temperature (both 60–180 s long).
+    const _: () = assert!(TRANSIENT_S >= 90.0);
 
     #[test]
     fn slope_fit_recovers_a_known_line() {
@@ -480,47 +476,41 @@ mod tests {
     }
 
     #[test]
-    fn heating_marks_only_heating_legs() {
+    fn every_rate_that_feeds_a_ramp_is_marked_in_either_direction() {
         use crate::schedule::parse;
-        // heat 200 -> 250 (rate applies), then cool 250 -> 150 (no mark)
-        let steps = parse("rate 1 6\nset 1 250 RampP\nrate 1 3\nset 1 150 RampP\n")
-            .unwrap();
-        let (marks, stored) = heating_rate_marks(&steps, 200.0);
-        assert_eq!(marks, vec![0]);
+        // heat 200 -> 250, then cool 250 -> 150: the scale is the same both ways
+        let steps = parse("rate 1 6\nset 1 250 RampP\nrate 1 3\nset 1 150 RampP\n").unwrap();
+        let (marks, stored) = ramp_rate_marks(&steps);
+        assert_eq!(marks, vec![0, 2]);
         assert!(!stored);
-        // a heating set with no preceding rate rides the stored rate
-        let steps = parse("set 1 250 RampP\n").unwrap();
-        let (marks, stored) = heating_rate_marks(&steps, 200.0);
+        // a plain set consumes the pending rate without using it
+        let steps = parse("rate 1 6\nset 1 250 PID\nset 1 240 RampP\n").unwrap();
+        let (marks, stored) = ramp_rate_marks(&steps);
         assert!(marks.is_empty());
-        assert!(stored);
+        assert!(stored); // the ramping set rides the stored rate
     }
 
     #[test]
     fn scaling_commands_corrects_marked_rates_and_spares_the_plan() {
         use crate::schedule::parse;
-        // heat 200 -> 250 (rate applies), then cool 250 -> 150 (no mark)
-        let steps = parse("rate 1 6\nset 1 250 RampP\nrate 1 3\nset 1 150 RampP\n")
+        let steps = parse("rate 1 3.683\nset 1 77 RampP\nrate 1 3.683\nset 1 340 RampP\n")
             .unwrap();
-        let (marks, _) = heating_rate_marks(&steps, 200.0);
+        let (marks, _) = ramp_rate_marks(&steps);
         let (overrides, notes) = scale_commands(&steps, &marks, 0.84);
-        assert_eq!(notes.len(), 1);
-        assert_eq!(overrides.len(), 1);
-        assert_eq!(overrides[0].0, 0); // the heating leg's rate step only
-        assert!((overrides[0].1 - 6.0 / 0.84).abs() < 1e-9);
+        assert_eq!(notes.len(), 2);
+        assert_eq!(overrides.len(), 2);
+        assert_eq!(overrides[0].0, 0);
+        assert_eq!(overrides[1].0, 2);
+        assert!((overrides[0].1 - 3.683 / 0.84).abs() < 1e-9);
         // …while the steps still say what the user wrote
         match &steps[0] {
             Step::Rate { value_k_per_min, .. } => {
-                assert!((*value_k_per_min - 6.0).abs() < 1e-9)
+                assert!((*value_k_per_min - 3.683).abs() < 1e-9)
             }
             _ => panic!("not a rate step"),
         }
-        match &steps[2] {
-            Step::Rate { value_k_per_min, .. } => assert!((*value_k_per_min - 3.0).abs() < 1e-9),
-            _ => panic!("not a rate step"),
-        }
+        assert!(notes[0].contains("ramp scale x0.840"), "{}", notes[0]);
         // a scale of 1.0 is a no-op: no notes, no overrides
-        let steps = parse("rate 1 6\nset 1 250 RampP\n").unwrap();
-        let (marks, _) = heating_rate_marks(&steps, 200.0);
         let (overrides, notes) = scale_commands(&steps, &marks, 1.0);
         assert!(overrides.is_empty() && notes.is_empty());
     }

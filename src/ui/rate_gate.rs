@@ -1,50 +1,49 @@
-//! The rate-calibration gate: pops up before any run that heats at a
-//! commanded rate, offering to measure this unit's actual/commanded
-//! scale with a short out-and-back leg and apply it to the planned
-//! rates (see [`crate::rate_calib`]). Cooling-only runs never gate.
+//! Runs, and the explicit ramp-scale measurement.
+//!
+//! Every real run (schedule or quick ramp) goes through
+//! [`CryoApp::gate_run`] and starts at once with the configured ramp scale
+//! (`settings::Settings::ramp_scale`): commanded rates are divided by it, so
+//! that ramps move at the K/min that was written. Nothing has to be decided
+//! before a run — the scale is a property of the instrument, not something
+//! to measure each time.
+//!
+//! [`CryoApp::start_scale_measurement`] is the exception: an out-and-back
+//! leg (see `crate::rate_calib`) that measures the scale, for the day the
+//! controller or its firmware changes. While it runs, a small window shows
+//! its progress and owns the cancel (Esc, Return or the button).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 
-use super::{return_pressed, CryoApp, BLUE, INK2, MUTED, RED};
+use super::{return_pressed, CryoApp, INK2, RED};
 use crate::device::{DeviceCmd, DeviceReply};
-use crate::rate_calib::{self, CalibMsg, LegPlan};
+use crate::rate_calib::{self, CalibMsg};
 use crate::schedule::Step;
 
-/// A run waiting behind the calibration gate.
+/// A run about to be launched.
 #[derive(Clone, Debug)]
 pub enum PendingRun {
     Schedule { steps: Vec<Step> },
     Quick { rate: f64, target: f64 },
 }
 
-/// How long a calibration stays "fresh" enough to reuse.
-const CALIB_FRESH_MIN: u64 = 60;
-
-pub enum RateGate {
-    /// normal case: a leg is possible, awaiting the user's choice
-    Proposal { run: PendingRun, leg: LegPlan },
-    /// not enough heating headroom to calibrate — only skip/cancel
-    NoHeadroom { run: PendingRun, why: String },
-    /// leg in flight; status lines arrive on the channel. `commanded`
-    /// flips once the leg has written to the instrument — a cancel only
-    /// needs to STOP heaters after that point.
-    Running {
-        run: PendingRun,
-        rx: Receiver<CalibMsg>,
-        abort: std::sync::Arc<AtomicBool>,
-        status: Vec<String>,
-        started: Instant,
-        commanded: bool,
-    },
-    /// leg finished badly — offer to run uncorrected
-    Failed { run: PendingRun, why: String },
+/// A ramp-scale measurement in flight. Status lines arrive on the
+/// channel; `commanded` flips once the leg has written to the instrument —
+/// a cancel only needs to STOP the heaters after that point.
+pub struct Measurement {
+    rx: Receiver<CalibMsg>,
+    /// set to make the leg thread give up (STOP ALL and app exit use it)
+    pub(super) abort: std::sync::Arc<AtomicBool>,
+    status: Vec<String>,
+    started: Instant,
+    /// has the leg written to the instrument yet? (then a cancel must
+    /// stop the heaters — see `measurement_ui`)
+    pub(super) commanded: bool,
 }
 
 impl CryoApp {
-    /// Entry point for every real run (schedule or quick ramp). Decides
-    /// whether a heating rate needs calibrating; otherwise starts at once.
+    /// Entry point for every real run (schedule or quick ramp).
     pub fn gate_run(&mut self, run: PendingRun) {
         // keyboard paths reach this past the disabled buttons, so the
         // one-run-at-a-time rule is enforced here, at the funnel
@@ -54,94 +53,41 @@ impl CryoApp {
             );
             return;
         }
-        if self.rate_gate.is_some() {
+        if self.measuring.is_some() {
             self.console_push(
-                "ERROR: a rate decision is already pending — answer the \
-                 calibration window first"
+                "ERROR: a ramp-scale measurement is running — wait for it, \
+                 or cancel it first"
                     .into(),
             );
             return;
         }
-        // telling heating from cooling needs a live temperature
-        let t_now = match self.snap.t_a {
-            Some(t) => t,
-            None => {
-                self.console_push(
-                    "note: no live temperature — running uncorrected \
-                     (rate calibration skipped)"
-                        .into(),
-                );
-                self.launch_run(run, 1.0);
-                return;
-            }
-        };
-        // does this run heat at a commanded rate at all?
-        let first_rate = match &run {
-            PendingRun::Quick { rate, target } => {
-                if *target > t_now + 0.5 {
-                    Some(*rate)
-                } else {
-                    None // cooling leg: never gated
-                }
-            }
-            PendingRun::Schedule { steps } => {
-                let (marks, stored_heat) = rate_calib::heating_rate_marks(steps, t_now);
-                if stored_heat {
-                    self.console_push(
-                        "note: a heating 'set' has no preceding 'rate' step — \
-                         it rides the instrument's stored rate and cannot be \
-                         corrected"
-                            .into(),
-                    );
-                }
-                marks.first().and_then(|&i| rate_of(&steps[i]))
-            }
-        };
-        match first_rate {
-            Some(r) => match rate_calib::plan_leg(r, t_now, self.max_setpoint) {
-                Some(leg) => self.rate_gate = Some(RateGate::Proposal { run, leg }),
-                None => {
-                    self.rate_gate = Some(RateGate::NoHeadroom {
-                        run,
-                        why: format!(
-                            "only {:.1} K of heating headroom below the max \
-                             setpoint {} K — the out leg needs at least 3 K",
-                            self.max_setpoint - 1.0 - t_now,
-                            self.max_setpoint
-                        ),
-                    });
-                }
-            },
-            None => self.launch_run(run, 1.0), // nothing to calibrate
-        }
+        self.launch_run(run, self.ramp_scale);
     }
 
-    /// Launch a run. The commanded rates of heating legs are divided by
-    /// `scale` (the firmware's ramp-scale correction) — as *overrides*, so
-    /// that the plan keeps the rate that was asked for and only the
-    /// instrument sees the corrected number.
+    /// Launch a run. The commanded rates of its ramps are divided by
+    /// `scale` — as *overrides*, so that the plan keeps the rate that was
+    /// asked for and only the instrument sees the corrected number.
     fn launch_run(&mut self, run: PendingRun, scale: f64) {
         match run {
             PendingRun::Quick { rate, target } => {
                 let cmd = rate / scale;
                 // a 'go' is an explicit command to move: engage control
-                // (a cancelled calibration leaves it OFF otherwise)
-                let engage = self.control_on != Some(true);
-                if engage {
+                // (a cancelled measurement leaves it OFF otherwise)
+                if self.control_on != Some(true) {
                     self.console_push("quick ramp: engaging control".into());
                 }
                 if (cmd - rate).abs() > 0.001 {
                     self.console_push(format!(
-                        "calibration x{scale:.3}: rate {rate:.3} -> commanded \
-                         {cmd:.3} K/min"
+                        "quick ramp: loop1 -> {target} K (RampP) at {rate:.3} K/min — \
+                         commanded {cmd:.3} (ramp scale x{scale:.3})"
+                    ));
+                } else {
+                    self.console_push(format!(
+                        "quick ramp: loop1 -> {target} K (RampP) at {rate:.3} K/min"
                     ));
                 }
-                self.console_push(format!(
-                    "quick ramp: loop1 -> {target} K (RampP) at commanded \
-                     {cmd:.3} K/min"
-                ));
                 let mut steps = Vec::new();
-                if engage {
+                if self.control_on != Some(true) {
                     steps.push(Step::Control);
                 }
                 let rate_step = steps.len(); // what the override refers to
@@ -155,10 +101,14 @@ impl CryoApp {
                 self.start_steps(steps, overrides, true);
             }
             PendingRun::Schedule { steps } => {
-                // recompute the marks at launch time: the temperature may
-                // have moved during the calibration leg
-                let t = self.snap.t_a.unwrap_or(0.0);
-                let (marks, _) = rate_calib::heating_rate_marks(&steps, t);
+                let (marks, stored) = rate_calib::ramp_rate_marks(&steps);
+                if stored {
+                    self.console_push(
+                        "note: a ramping 'set' has no 'rate' step in front of it — it \
+                         rides the instrument's stored rate and is not corrected"
+                            .into(),
+                    );
+                }
                 let (overrides, notes) = rate_calib::scale_commands(&steps, &marks, scale);
                 for note in notes {
                     self.console_push(note.clone());
@@ -171,308 +121,70 @@ impl CryoApp {
         }
     }
 
-    /// Pump calibration messages, then render the popup. Called every
-    /// frame from `App::ui`.
-    pub fn rate_gate_ui(&mut self, ctx: &egui::Context) {
-        self.pump_rate_gate();
-
-        // NB: `RateGate` cannot derive Clone (it owns a Receiver), so the
-        // windows below only *borrow* the state; whatever a button asks
-        // for is queued here and applied after rendering, once the
-        // borrow has ended.
-        enum GateAction {
-            Calibrate { run: PendingRun, leg: LegPlan },
-            UseLast { run: PendingRun, scale: f64 },
-            Uncorrected { run: PendingRun },
-            Cancel,
-        }
-        let mut action: Option<GateAction> = None;
-
-        // a fresh-enough earlier measurement can be reused (Copy data)
-        let last = self
-            .last_calib
-            .filter(|(_, _, when)| when.elapsed().as_secs() / 60 <= CALIB_FRESH_MIN);
-
-        match &self.rate_gate {
-            None => {}
-            Some(RateGate::Proposal { run, leg }) => {
-                egui::Window::new("rate calibration")
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
-                        // Esc = cancel, same as the button; Return = the
-                        // primary action, "calibrate & run"
-                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            action = Some(GateAction::Cancel);
-                        }
-                        if return_pressed(ui) {
-                            action = Some(GateAction::Calibrate {
-                                run: run.clone(),
-                                leg: leg.clone(),
-                            });
-                        }
-                        ui.label(run_summary(run, leg.t_start));
-                        ui.label(
-                            egui::RichText::new(
-                                "this unit's firmware ramps at ~0.84x the commanded \
-                                 rate — measure it now and correct the planned rates?",
-                            )
-                            .small()
-                            .color(INK2),
-                        );
-                        ui.separator();
-                        ui.label(format!(
-                            "out-and-back: {:.1} -> {:.1} K at {:.2} K/min \
-                             commanded, then glide back ({:.0} K span)",
-                            leg.t_start,
-                            leg.leg_target,
-                            leg.rate_cmd,
-                            leg.leg_target - leg.t_start
-                        ));
-                        if (leg.rate_cmd - leg.rate_plan).abs() > 0.01 {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "probing at {:.2} K/min, not the plan's \
-                                     {:.2} — the scale is rate-independent \
-                                     (measured across 3-12 K/min on this unit)",
-                                    leg.rate_cmd, leg.rate_plan
-                                ))
-                                .small()
-                                .color(MUTED),
-                            );
-                        }
-                        if let Some((scale, at_k, when)) = last {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "last calibration: x{scale:.3} at {at_k:.0} K, \
-                                     {} min ago",
-                                    when.elapsed().as_secs() / 60
-                                ))
-                                .small()
-                                .color(MUTED),
-                            );
-                        }
-                        ui.separator();
-                        // one size for all four — the primary is told
-                        // apart by its blue fill, not by being bigger
-                        ui.horizontal(|ui| {
-                            let cal = ui.add_sized(
-                                [140.0, 26.0],
-                                egui::Button::new(
-                                    egui::RichText::new("calibrate & run")
-                                        .strong()
-                                        .color(egui::Color32::WHITE),
-                                )
-                                .fill(BLUE),
-                            );
-                            if cal.clicked() {
-                                action = Some(GateAction::Calibrate {
-                                    run: run.clone(),
-                                    leg: leg.clone(),
-                                });
-                            }
-                            if let Some((scale, _, _)) = last {
-                                if ui
-                                    .add_sized(
-                                        [140.0, 26.0],
-                                        egui::Button::new(format!("use last (x{scale:.3})")),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(GateAction::UseLast {
-                                        run: run.clone(),
-                                        scale,
-                                    });
-                                }
-                            }
-                            if ui
-                                .add_sized([140.0, 26.0], egui::Button::new("run uncorrected"))
-                                .clicked()
-                            {
-                                action = Some(GateAction::Uncorrected { run: run.clone() });
-                            }
-                            if ui
-                                .add_sized([140.0, 26.0], egui::Button::new("cancel"))
-                                .clicked()
-                            {
-                                action = Some(GateAction::Cancel);
-                            }
-                        });
-                    });
-            }
-            Some(RateGate::NoHeadroom { run, why }) | Some(RateGate::Failed { run, why }) => {
-                let title = if matches!(self.rate_gate, Some(RateGate::Failed { .. })) {
-                    "rate calibration failed"
-                } else {
-                    "rate calibration"
-                };
-                let summary = run_summary(run, self.snap.t_a.unwrap_or(0.0));
-                let mut choice = None;
-                egui::Window::new(title)
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
-                        // Esc = cancel, same as the button; Return =
-                        // the primary action, "run uncorrected"
-                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            choice = Some(false);
-                        }
-                        if return_pressed(ui) {
-                            choice = Some(true);
-                        }
-                        ui.label(summary);
-                        ui.label(egui::RichText::new(why).color(RED));
-                        ui.separator();
-                        // same uniform button size as the proposal window
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_sized([140.0, 26.0], egui::Button::new("run uncorrected"))
-                                .clicked()
-                            {
-                                choice = Some(true);
-                            }
-                            if ui
-                                .add_sized([140.0, 26.0], egui::Button::new("cancel"))
-                                .clicked()
-                            {
-                                choice = Some(false);
-                            }
-                        });
-                    });
-                match choice {
-                    Some(true) => {
-                        action = Some(GateAction::Uncorrected { run: run.clone() })
-                    }
-                    Some(false) => action = Some(GateAction::Cancel),
-                    None => {}
-                }
-            }
-            Some(RateGate::Running { status, started, .. }) => {
-                egui::Window::new("rate calibration — running")
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
-                        // cancel via Esc, Return or the button — and it
-                        // must feel instant: the gate closes NOW, the leg
-                        // thread sees the flag and stops the heaters on
-                        // its next poll
-                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) || return_pressed(ui) {
-                            action = Some(GateAction::Cancel);
-                        }
-                        let el = started.elapsed().as_secs();
-                        ui.label(format!(
-                            "measuring the actual ramp rate ({}:{:02} elapsed)",
-                            el / 60,
-                            el % 60
-                        ));
-                        egui::ScrollArea::vertical()
-                            .max_height(140.0)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                for line in status {
-                                    ui.monospace(egui::RichText::new(line).small());
-                                }
-                            });
-                        if ui
-                            .button(egui::RichText::new("cancel").color(RED))
-                            .clicked()
-                        {
-                            action = Some(GateAction::Cancel);
-                        }
-                    });
-            }
-        }
-
-        // apply the queued action now that nothing borrows `self`
-        match action {
-            Some(GateAction::Calibrate { run, leg }) => self.start_calibration(run, leg),
-            Some(GateAction::UseLast { run, scale }) => {
-                self.rate_gate = None;
-                self.console_push(format!(
-                    "using calibration x{scale:.3} from earlier this session"
-                ));
-                self.launch_run(run, scale);
-            }
-            Some(GateAction::Uncorrected { run }) => {
-                self.rate_gate = None;
-                self.launch_run(run, 1.0);
-            }
-            Some(GateAction::Cancel) => {
-                // For the Running gate this is a user cancel: flag the
-                // leg and close the window NOW (the thread's later Done
-                // lands nowhere and the queued run is dropped). For the
-                // other gate states it is a plain dismiss.
-                if let Some(RateGate::Running { abort, commanded, .. }) =
-                    self.rate_gate.take()
-                {
-                    abort.store(true, Ordering::Relaxed);
-                    if commanded {
-                        // the leg has written to the instrument: remove
-                        // heat NOW, synchronously — a delayed STOP from
-                        // the thread could kill a run launched later
-                        match self.ask(DeviceCmd::Stop) {
-                            Some(DeviceReply::Ok) => {
-                                self.console_push(
-                                    "rate calibration cancelled — stopping heaters"
-                                        .into(),
-                                );
-                            }
-                            Some(DeviceReply::Nak(e)) | Some(DeviceReply::Error(e)) => {
-                                self.console_push(format!(
-                                    "ERROR: rate calibration cancelled, but STOP \
-                                     failed ({e}) — check the instrument"
-                                ));
-                            }
-                            _ => self.console_push(
-                                "ERROR: rate calibration cancelled; STOP got no \
-                                 reply — check the instrument"
-                                    .into(),
-                            ),
-                        }
-                    } else {
-                        // cancelled during settling: nothing was commanded,
-                        // the instrument is exactly as it was before
-                        self.console_push(
-                            "rate calibration cancelled — nothing was changed"
-                                .into(),
-                        );
-                    }
-                    self.csv_row("rate calibration cancelled");
-                }
-            }
-            None => {}
-        }
-    }
-
-    /// Kick off the calibration thread and switch the gate to Running.
-    fn start_calibration(&mut self, run: PendingRun, leg: LegPlan) {
-        // the leg must heat — with loops off the plant drifts toward
-        // ambient and the fit would measure that drift (checked in the
-        // thread too, but failing here is instant)
-        if self.control_on != Some(true) {
-            let why =
-                "loops are OFF — engage control before calibrating (the leg must heat)"
-                    .to_string();
-            self.console_push(format!("rate calibration failed: {why}"));
-            self.rate_gate = Some(RateGate::Failed { run, why });
+    /// Measure the ramp scale instead of trusting the setting: an
+    /// out-and-back leg that heats a known span, waits for the slope to
+    /// settle, fits it, and glides back.
+    pub fn start_scale_measurement(&mut self) {
+        if self.runner.is_some() {
+            self.console_push(
+                "ERROR: a schedule is running — abort it first (the leg needs \
+                 the instrument)"
+                    .into(),
+            );
             return;
         }
+        if self.measuring.is_some() {
+            self.console_push("ERROR: a measurement is already running".into());
+            return;
+        }
+        if self.link.is_none() {
+            self.console_push("ERROR: not connected".into());
+            return;
+        }
+        // the leg must heat — with loops off the plant only drifts toward
+        // ambient, and the fit would measure that drift as a "ramp"
+        if self.control_on != Some(true) {
+            self.console_push(
+                "ERROR: loops are OFF — engage control before measuring (the leg \
+                 must heat)"
+                    .into(),
+            );
+            return;
+        }
+        let Some(t_now) = self.snap.t_a else {
+            self.console_push("ERROR: no live temperature (channel A)".into());
+            return;
+        };
+        let Some(leg) = rate_calib::plan_measurement(t_now, self.max_setpoint) else {
+            self.console_push(format!(
+                "ERROR: not enough room to measure — only {:.1} K below the max \
+                 setpoint {} K, and the leg heats {:.1} K",
+                self.max_setpoint - 1.0 - t_now,
+                self.max_setpoint,
+                rate_calib::measurement_span_k(),
+            ));
+            return;
+        };
         let req_tx = match &self.link {
             Some(link) => link.req_tx.clone(),
-            None => {
-                self.console_push("ERROR: not connected".into());
-                return;
-            }
+            None => return,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         // the leg's out-and-back ramps are a measurement, not the user's
         // schedule: nothing of them may linger as a planned line
         self.ramp = None;
         let abort = std::sync::Arc::new(AtomicBool::new(false));
+        let span = leg.leg_target - leg.t_start;
         rate_calib::spawn(leg, req_tx, tx, abort.clone());
-        self.console_push("rate calibration starting (out-and-back leg)".into());
-        self.rate_gate = Some(RateGate::Running {
-            run,
+        self.console_push(format!(
+            "measuring the ramp scale: {t_now:.1} -> {:.1} K at {:.0} K/min commanded, \
+             waiting for the slope to settle, then back — about 7 min. The instrument \
+             is HEATED meanwhile (Esc cancels).",
+            t_now + span,
+            rate_calib::PROBE_RATE,
+        ));
+        self.csv_row("ramp scale measurement starting (out-and-back leg)");
+        self.measuring = Some(Measurement {
             rx,
             abort,
             status: Vec::new(),
@@ -481,15 +193,100 @@ impl CryoApp {
         });
     }
 
-    /// Receive calibration messages into UI state; a `Done` either
-    /// launches the run (with the measured scale) or switches to Failed.
-    fn pump_rate_gate(&mut self) {
+    /// Pump measurement messages, then render its window. Called every
+    /// frame from `App::ui`.
+    pub fn measurement_ui(&mut self, ctx: &egui::Context) {
+        self.pump_measurement();
+        let Some(Measurement { status, started, .. }) = &self.measuring else {
+            return;
+        };
+        let mut cancel = false;
+        egui::Window::new("ramp scale — measuring")
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                // Esc = cancel, same as the button; Return cancels too —
+                // there is no other action this window could mean
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) || return_pressed(ui) {
+                    cancel = true;
+                }
+                let el = started.elapsed().as_secs();
+                ui.label(format!(
+                    "measuring how fast the instrument really ramps ({}:{:02} elapsed)",
+                    el / 60,
+                    el % 60
+                ));
+                egui::ScrollArea::vertical()
+                    .max_height(140.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in status {
+                            ui.monospace(egui::RichText::new(line).small());
+                        }
+                    });
+                ui.label(
+                    egui::RichText::new(
+                        "Esc, Return or the button cancels — the heaters are stopped at once",
+                    )
+                    .small()
+                    .color(INK2),
+                );
+                if ui.button(egui::RichText::new("cancel").color(RED)).clicked() {
+                    cancel = true;
+                }
+            });
+        if cancel {
+            // the window closes NOW; the leg thread sees the flag on its
+            // next poll and never STOPs by itself
+            if let Some(m) = self.measuring.take() {
+                m.abort.store(true, Ordering::Relaxed);
+                if m.commanded {
+                    // the leg has written to the instrument: remove heat
+                    // NOW, synchronously
+                    match self.ask(DeviceCmd::Stop) {
+                        Some(DeviceReply::Ok) => {
+                            self.console_push(
+                                "ramp scale measurement cancelled — stopping heaters"
+                                    .into(),
+                            );
+                        }
+                        Some(DeviceReply::Nak(e)) | Some(DeviceReply::Error(e)) => {
+                            self.console_push(format!(
+                                "ERROR: measurement cancelled, but STOP failed ({e}) — \
+                                 check the instrument"
+                            ));
+                        }
+                        _ => self.console_push(
+                            "ERROR: measurement cancelled; STOP got no reply — check \
+                             the instrument"
+                                .into(),
+                        ),
+                    }
+                } else {
+                    // cancelled before anything was commanded: the
+                    // instrument is exactly as it was
+                    self.console_push(
+                        "ramp scale measurement cancelled — nothing was changed".into(),
+                    );
+                }
+                self.console_push(format!(
+                    "the ramp scale stays x{:.3}",
+                    self.ramp_scale
+                ));
+                self.csv_row("ramp scale measurement cancelled");
+            }
+        }
+    }
+
+    /// Receive measurement messages into UI state; a `Done` stores the
+    /// measured scale (or says why it failed).
+    fn pump_measurement(&mut self) {
         // NB: receive into owned values first — the borrow of the channel
-        // must end before `self` is mutated (a first Rust lesson).
+        // must end before `self` is mutated.
         let mut lines = Vec::new();
         let mut done: Option<Result<f64, String>> = None;
         let mut commanded_now = false;
-        if let Some(RateGate::Running { rx, .. }) = &self.rate_gate {
+        if let Some(Measurement { rx, .. }) = &self.measuring {
             loop {
                 match rx.try_recv() {
                     Ok(CalibMsg::Commanded) => commanded_now = true,
@@ -500,88 +297,73 @@ impl CryoApp {
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        done = Some(Err("calibration thread ended unexpectedly".into()));
+                        done = Some(Err("the measurement thread ended unexpectedly".into()));
                         break;
                     }
                 }
             }
         }
         if commanded_now {
-            if let Some(RateGate::Running { commanded, .. }) = &mut self.rate_gate {
-                *commanded = true;
+            if let Some(m) = &mut self.measuring {
+                m.commanded = true;
             }
         }
         if !lines.is_empty() {
-            // echo to the console too — the popup is ephemeral, and the
+            // echo to the console too — the window is ephemeral, and the
             // console is where post-mortems happen
             for line in &lines {
                 self.console_push(line.clone());
             }
-            if let Some(RateGate::Running { status, .. }) = &mut self.rate_gate {
-                status.extend(lines);
-                if status.len() > 40 {
-                    status.drain(..status.len() - 40);
+            if let Some(m) = &mut self.measuring {
+                m.status.extend(lines);
+                if m.status.len() > 60 {
+                    m.status.drain(..m.status.len() - 60);
                 }
             }
         }
         if let Some(res) = done {
-            if let Some(RateGate::Running { run, .. }) = self.rate_gate.take() {
+            // the window closes with the result
+            if self.measuring.take().is_some() {
                 match res {
                     Ok(scale) => {
-                        self.last_calib = Some((
-                            scale,
-                            self.snap.t_a.unwrap_or(0.0),
-                            Instant::now(),
-                        ));
+                        let old = self.ramp_scale;
+                        self.set_ramp_scale(scale);
+                        let at_k = self.snap.t_a.unwrap_or(0.0);
                         let msg = format!(
-                            "rate calibration: x{scale:.3} (actual/commanded) — \
-                             planned heating rates divided by it"
+                            "ramp scale measured: x{scale:.3} at {at_k:.0} K — saved \
+                             (was x{old:.3}); commanded rates are divided by it"
                         );
                         self.console_push(msg.clone());
                         self.csv_row(&msg);
-                        self.launch_run(run, scale);
+                        if (scale - crate::settings::DEFAULT_RAMP_SCALE).abs() > 0.05 {
+                            self.console_push(
+                                "note: that is far from the x0.840 measured on this \
+                                 unit so far — if the leg started right after a \
+                                 setpoint change, or the heater was pegged, measure \
+                                 again from a settled plateau"
+                                    .into(),
+                                );
+                        }
                     }
                     Err(why) => {
                         if why.starts_with("aborted") {
-                            // user cancelled: no failure dialog, and the
-                            // queued run is NOT started uncorrected
-                            self.console_push(
-                                "rate calibration cancelled — run not started".into(),
-                            );
-                            self.csv_row("rate calibration cancelled");
+                            self.console_push(format!(
+                                "ramp scale measurement cancelled — the setting is \
+                                 unchanged (x{:.3})",
+                                self.ramp_scale
+                            ));
+                            self.csv_row("ramp scale measurement cancelled");
                         } else {
-                            self.console_push(format!("rate calibration failed: {why}"));
-                            self.rate_gate = Some(RateGate::Failed { run, why });
+                            self.console_push(format!(
+                                "ERROR: ramp-scale measurement failed: {why} — the \
+                                 setting is unchanged (x{:.3})",
+                                self.ramp_scale
+                            ));
+                            self.csv_row("ramp scale measurement failed");
                         }
                     }
                 }
             }
-        }
-    }
-}
-
-fn rate_of(step: &Step) -> Option<f64> {
-    match step {
-        Step::Rate { value_k_per_min, .. } => Some(*value_k_per_min),
-        _ => None,
-    }
-}
-
-fn run_summary(run: &PendingRun, t_now: f64) -> String {
-    match run {
-        PendingRun::Quick { rate, target } => {
-            format!("quick ramp {t_now:.1} -> {target} K at {rate} K/min")
-        }
-        PendingRun::Schedule { steps } => {
-            let (marks, _) = rate_calib::heating_rate_marks(steps, t_now);
-            let first = marks.first().and_then(|&i| rate_of(&steps[i]));
-            format!(
-                "schedule with {} heating rate step(s){}",
-                marks.len(),
-                first
-                    .map(|r| format!(", first at {r} K/min"))
-                    .unwrap_or_default()
-            )
         }
     }
 }
@@ -591,7 +373,7 @@ mod tests {
     use egui::{Event, FullOutput, RawInput};
 
     /// Headless egui frame: nothing to upload textures to, so clear them.
-    fn frame(ctx: &egui::Context, raw: RawInput, mut ui_fn: impl FnMut(&mut egui::Ui)) {
+    fn frame(ctx: &egui::Context, raw: RawInput, ui_fn: impl FnMut(&mut egui::Ui)) {
         let mut out: FullOutput = ctx.run_ui(raw, ui_fn);
         out.textures_delta.clear();
     }

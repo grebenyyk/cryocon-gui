@@ -107,8 +107,7 @@ impl CryoApp {
                 // return-key match is what inserts newlines; with it off,
                 // Enter is a no-op here). Computed after the button strip,
                 // so the very frame a dialog opens is already covered.
-                let dialog_open =
-                    self.pending_set.is_some() || self.rate_gate.is_some();
+                let dialog_open = self.pending_set.is_some() || self.measuring.is_some();
                 let mut editor = egui::TextEdit::multiline(&mut self.schedule_text)
                     .code_editor()
                     .desired_width(f32::INFINITY)

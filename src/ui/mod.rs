@@ -6,7 +6,7 @@ pub mod live;
 pub mod rate_gate;
 pub mod schedule_ui;
 
-use rate_gate::RateGate;
+use rate_gate::Measurement;
 
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
@@ -17,6 +17,7 @@ use crate::logging::CsvLog;
 use crate::platform::Awake;
 use crate::ramp::{is_ramp_type, PlannedRamp};
 use crate::schedule::{self, Progress, Step};
+use crate::settings::Settings;
 
 /// Palette (light) — kept in one place so the panels stay consistent.
 pub const BLUE: egui::Color32 = egui::Color32::from_rgb(0x2a, 0x78, 0xd6);
@@ -136,12 +137,14 @@ pub struct CryoApp {
     pub prog_rx: Option<Receiver<Progress>>,
     pub console: Vec<String>,
 
-    /// Rate-calibration gate: set while a rate-bearing run waits for the
-    /// user's choice or while the calibration leg is in flight
-    /// (see `rate_gate.rs`).
-    pub rate_gate: Option<RateGate>,
-    /// Last successful calibration: (scale, K where measured, when).
-    pub last_calib: Option<(f64, f64, std::time::Instant)>,
+    /// A ramp-scale measurement in flight (see `rate_gate.rs`).
+    pub measuring: Option<Measurement>,
+    /// How far the instrument's ramp really moves per K/min commanded
+    /// (0.84 on this unit). Commanded rates are divided by it, so that
+    /// ramps move at the rate that was written. Remembered between launches.
+    pub ramp_scale: f64,
+    /// the value as last written to the settings file
+    pub saved_ramp_scale: f64,
 
     // safety
     pub max_setpoint: f64,
@@ -183,6 +186,7 @@ pub enum PendingSet {
 
 impl CryoApp {
     pub fn new() -> Self {
+        let settings = Settings::load();
         Self {
             host: "192.168.1.5".into(),
             port: "5000".into(),
@@ -204,8 +208,9 @@ impl CryoApp {
             runner: None,
             prog_rx: None,
             console: vec!["welcome — connect to the instrument or the mock".into()],
-            rate_gate: None,
-            last_calib: None,
+            measuring: None,
+            ramp_scale: settings.ramp_scale,
+            saved_ramp_scale: settings.ramp_scale,
             // a guard against typos (3400 for 340), not a working limit:
             // the experiments here run to 340 K. It used to be 300 — the
             // instrument's over-temperature threshold — which only made
@@ -443,6 +448,26 @@ impl CryoApp {
         }
     }
 
+    /// Change the ramp scale and remember it. A value outside the
+    /// plausible range is pulled back to the edge of it, not trusted.
+    pub fn set_ramp_scale(&mut self, v: f64) {
+        self.ramp_scale = v.clamp(
+            crate::settings::RAMP_SCALE_RANGE.0,
+            crate::settings::RAMP_SCALE_RANGE.1,
+        );
+        if (self.ramp_scale - self.saved_ramp_scale).abs() <= 1e-4 {
+            return;
+        }
+        let settings = Settings { ramp_scale: self.ramp_scale };
+        match settings.save() {
+            Ok(()) => self.saved_ramp_scale = self.ramp_scale,
+            Err(e) => {
+                let where_to = Settings::path().map(|p| p.display().to_string()).unwrap_or_default();
+                self.console_push(format!("ERROR: cannot save the settings ({where_to}): {e}"));
+            }
+        }
+    }
+
     /// The one big red button: heaters off, schedule aborted, log closed.
     /// Reports exactly which of those actually happened.
     fn stop_all(&mut self) {
@@ -451,14 +476,14 @@ impl CryoApp {
             r.abort.store(true, std::sync::atomic::Ordering::Relaxed);
             parts.push("schedule aborted".into());
         }
-        // an in-flight calibration leg is also a thing that heats
-        if let Some(RateGate::Running { abort, .. }) = &self.rate_gate {
-            abort.store(true, std::sync::atomic::Ordering::Relaxed);
-            parts.push("calibration aborted".into());
+        // an in-flight measurement leg is also a thing that heats
+        if let Some(m) = &self.measuring {
+            m.abort.store(true, std::sync::atomic::Ordering::Relaxed);
+            parts.push("ramp-scale measurement aborted".into());
         }
-        if self.rate_gate.is_some() {
-            self.rate_gate = None; // pending popups close with it
-        }
+        // the leg thread never STOPs by itself, and this function sends
+        // its own STOP below — so closing its window is all it takes
+        self.measuring = None;
         self.ramp = None; // whatever was planned, this stops it
         // "heaters stopped" is only true once the instrument has taken the
         // STOP — an unconfirmed one must be the loudest line of the report
@@ -623,11 +648,9 @@ impl CryoApp {
             );
             return;
         }
-        if self.rate_gate.is_some() {
+        if self.measuring.is_some() {
             self.console_push(
-                "ERROR: a rate decision is pending — answer the calibration \
-                 window first"
-                    .into(),
+                "ERROR: a ramp-scale measurement is running — cancel it first".into(),
             );
             return;
         }
@@ -938,8 +961,8 @@ impl eframe::App for CryoApp {
         if let Some(r) = &self.runner {
             r.abort.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        if let Some(RateGate::Running { abort, .. }) = &self.rate_gate {
-            abort.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(m) = &self.measuring {
+            m.abort.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.csv = None; // close + flush the session log
         std::process::exit(0);
@@ -965,11 +988,15 @@ impl eframe::App for CryoApp {
         egui::Panel::left("live")
             .default_size(300.0)
             .min_size(220.0)
-            // The panel's content is about as tall as the default window:
-            // a ramp under way adds two rows, and a smaller window takes
-            // height away — either used to push the warm-up button off the
-            // bottom, where nothing could reach it. It scrolls instead.
+            // The panel's content is taller than the default window: a
+            // smaller window, or a ramp under way, used to push the safety
+            // settings and the warm-up button off the bottom, where nothing
+            // could reach them. It scrolls instead. The scroll bar is the
+            // thin, always-visible kind: egui's default bar is invisible
+            // unless the pointer is already over the area, and nothing then
+            // said that the panel continues below the window edge.
             .show(ui, |ui| {
+                ui.style_mut().spacing.scroll = egui::style::ScrollStyle::thin();
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| self.live_panel(ui));
@@ -1121,8 +1148,8 @@ impl eframe::App for CryoApp {
             None => {}
         }
 
-        // rate-calibration popup (gates any run that heats at a rate)
-        self.rate_gate_ui(&ctx);
+        // the ramp-scale measurement's window (progress + cancel)
+        self.measurement_ui(&ctx);
     }
 }
 

@@ -33,19 +33,23 @@ Features:
   (`control / stop / set / rate / wait / stable / log`)
 - quick-ramp panels: "go to T in N minutes" (rate derived from the live
   temperature) and "go to T at R K/min"
-- **live rate calibration**: this unit's firmware ramps at ~0.84× the
-  commanded rate (measured 2026-09-30 at four commanded rates, heater
-  never saturated). Before any run that heats at a commanded rate, the
-  app offers to measure the scale with a short out-and-back leg (probe
-  at 4–12 K/min, span-based slope fit, heater-saturation aware) and
-  divides the commanded rates by it, so ramps actually move at the
-  requested K/min — the *planned* line keeps the rate you wrote. It
-  refuses to calibrate while the temperature is still drifting or control
-  is off. Cooling legs are not corrected: the same factor showed up there
-  too on 2026-12-15 (a 60-minute cooldown took 71), so an uncalibrated
-  cooling schedule runs ~19 % long — the planned line makes that visible.
+- **ramp scale** (a setting, remembered between launches): this unit's
+  firmware ramps at ×0.84 of the commanded rate — the same heating and
+  cooling, at 2.9–6 K/min, from 80 to 340 K, in every ramp ever logged
+  (seven of them, all within 0.841–0.849). The app divides the commanded
+  rates by it, so ramps actually move at the K/min you write — in
+  schedules and in the quick-ramp panels, in both directions — while the
+  *planned* line keeps the rate as written. Nothing is measured before a
+  run: the short calibration leg it used to run is itself a ramp, and the
+  first minutes of any ramp are a transient (a dip and a catch-up from a
+  plateau, ringing from base temperature), so it fitted the transient and
+  came out wrong. A `measure…` button runs that leg on request only — now
+  waiting two minutes for the slope to settle first — for the day the
+  controller or its firmware changes.
+- the left panel scrolls (its scroll bar is always visible): it is taller
+  than the default window
 - CSV logging compatible with the bash toolchain (`match_temps.py`,
-  `plot_ramp.py`); schedule runs, quick ramps and calibrations all land
+  `plot_ramp.py`); schedule runs, quick ramps and measurements all land
   in the same log. Every reading is stamped with the moment it was taken,
   never with the moment the row happens to be written.
 - keyboard: `Return` applies the manual setpoint and fires the quick-ramp

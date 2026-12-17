@@ -3,6 +3,7 @@
 
 use super::{CryoApp, BLUE, GREEN, INK2, LinkState, MUTED, ORANGE, RED, TYPES, VIOLET};
 use super::rate_gate::PendingRun;
+use crate::settings::RAMP_SCALE_RANGE;
 use egui_plot::{Legend, Line, LineStyle, Plot, PlotPoint, PlotResponse};
 use std::time::SystemTime;
 
@@ -130,7 +131,7 @@ impl CryoApp {
         // ---- manual setpoint ------------------------------------------
         ui.heading("set setpoint");
         // a dialog window up = it owns Return; fields must not submit
-        let dialog_open = self.pending_set.is_some() || self.rate_gate.is_some();
+        let dialog_open = self.pending_set.is_some() || self.measuring.is_some();
         let mut enter_apply = false;
         egui::Grid::new("manual-set").num_columns(2).show(ui, |ui| {
             ui.label("value, K");
@@ -161,6 +162,48 @@ impl CryoApp {
 
         // ---- quick ramps ------------------------------------------------
         self.quick_ramp_panels(ui);
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+
+        // ---- instrument -------------------------------------------------
+        ui.heading("instrument");
+        ui.horizontal(|ui| {
+            ui.label("ramp scale");
+            let mut scale = self.ramp_scale;
+            let field = ui.add(
+                egui::DragValue::new(&mut scale)
+                    .range(RAMP_SCALE_RANGE.0..=RAMP_SCALE_RANGE.1)
+                    .speed(0.004)
+                    .custom_formatter(|v, _| format!("×{v:.3}"))
+                    .custom_parser(|s| {
+                        s.trim_start_matches(['×', 'x', 'X']).trim().parse::<f64>().ok()
+                    }),
+            );
+            if field.changed() {
+                self.set_ramp_scale(scale);
+            }
+            field.on_hover_text(
+                "how far the instrument's ramp really moves per K/min commanded: \
+                 ×0.84 on this unit (firmware 3.39F) — the same heating and cooling, \
+                 in every ramp logged. The app divides commanded rates by it, so ramps \
+                 move at the rate you write. Change it only for a different controller \
+                 or firmware. Remembered between launches.",
+            );
+            if ui
+                .small_button("measure…")
+                .on_hover_text(
+                    "measure it instead of trusting the setting: heats about 13 K at \
+                     4 K/min, waits two minutes for the slope to settle, fits it and \
+                     glides back (about 7 min). Needs control ON and a settled \
+                     temperature; refused without enough room below the max setpoint.",
+                )
+                .clicked()
+            {
+                self.start_scale_measurement();
+            }
+        });
 
         ui.add_space(10.0);
         ui.separator();
@@ -214,7 +257,7 @@ impl CryoApp {
     fn quick_ramp_panels(&mut self, ui: &mut egui::Ui) {
         let running = self.runner.is_some();
         // a dialog window up = it owns Return; fields must not submit
-        let dialog_open = self.pending_set.is_some() || self.rate_gate.is_some();
+        let dialog_open = self.pending_set.is_some() || self.measuring.is_some();
 
         // ---- panel 1: reach the target within a given time -------------
         ui.heading("go to · in time");
@@ -327,9 +370,8 @@ impl CryoApp {
         Ok(delta / minutes)
     }
 
-    /// Handle a quick-panel "go": clamp the target, then hand the ramp
-    /// to the rate-calibration gate (which starts it directly for
-    /// cooling legs — only heating at a commanded rate is gated).
+    /// Handle a quick-panel "go": clamp the target, then start the ramp
+    /// (with the commanded rate corrected for the instrument's ramp scale).
     fn launch_quick_ramp(&mut self, rate: f64, target: f64) {
         // the same clamp as every other setpoint write
         let target = if target > self.max_setpoint {
